@@ -6,7 +6,10 @@ This Rust implementation targets drop-in compatibility with upstream pv 1.12.0. 
 
 - `src/main.rs`: dispatch, sources, output setup, and store-and-forward orchestration.
 - `src/cli.rs`: clap configuration, checked quantity parsing, and validation.
-- `src/transfer.rs`: buffered IO, Linux kernel copying, throttling, sparse output, direct IO, and recoverable read errors.
+- `src/inputs.rs`: size discovery and lazy input opening.
+- `src/paths.rs`: file identity checks and safe opening of destinations.
+- `src/throttle.rs`: rate schedule shared across inputs and copy backends.
+- `src/transfer.rs`: buffered IO, Linux kernel copying, sparse output, direct IO, and recoverable read errors.
 - `src/display.rs`: format parsing, counters, rolling rates, timing, statistics, and rendering.
 - `src/error.rs`: typed failure categories and exit statuses.
 - `src/control.rs`: private Unix socket updates and queries.

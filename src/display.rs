@@ -410,6 +410,29 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn remaining(&self) -> Option<u64> {
+        if !self.config.stop_at_size {
+            return None;
+        }
+        self.config
+            .total
+            .map(|total| total.saturating_sub(self.units))
+    }
+
+    pub fn check_cancelled(&self) -> io::Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(config: Config) -> Self {
         let tokens = config
             .format

@@ -2,98 +2,167 @@ use crate::cli::Config;
 #[cfg(unix)]
 use crate::{
     display::Display,
-    transfer::{self, Input, Output, Throttle},
+    throttle::Throttle,
+    transfer::{self, Input, Output},
 };
 #[cfg(unix)]
-use std::io;
+use std::{
+    fs::File,
+    io,
+    os::fd::OwnedFd,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
 #[cfg(unix)]
 pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::fs::File;
-    use std::os::fd::{FromRawFd, IntoRawFd};
-    use std::process::{Command, Stdio};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+    use std::os::unix::process::ExitStatusExt;
+
     let Some(command) = config.files.first() else {
         return Err("--monitor requires -- COMMAND [ARGS]".into());
     };
+    let source = Input::open("-")?;
+    let sink =
+        Output::open(&config).map_err(|e| crate::error::io_failure(2, "output open error", e))?;
+    crate::paths::check_pair(&source, &sink)?;
     let mut child = Command::new(command)
         .args(&config.files[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let input_pipe = child.stdin.take().unwrap();
-    let output_pipe = child.stdout.take().unwrap();
+    let input_pipe = File::from(OwnedFd::from(child.stdin.take().unwrap()));
+    let output_pipe = File::from(OwnedFd::from(child.stdout.take().unwrap()));
+
     let side = config.monitor.as_deref().unwrap();
-    let mut input_config = config.clone();
-    if matches!(side, "out" | "1") {
-        input_config.quiet = true;
-        input_config.numeric = false;
-        input_config.stats = false;
-    }
-    let mut output_config = config.clone();
-    if matches!(side, "in" | "0") {
-        output_config.quiet = true;
-        output_config.numeric = false;
-        output_config.stats = false;
-    }
-    input_config.name.get_or_insert_with(|| "input".into());
-    output_config.name.get_or_insert_with(|| "output".into());
-    let cancel = Arc::new(AtomicBool::new(false));
-    let input_cancel = cancel.clone();
-    let writer = std::thread::spawn(move || -> io::Result<()> {
-        let mut display = Display::new(input_config);
-        display.cancel = Some(input_cancel);
-        let mut source = Input::open("-")?;
-        // SAFETY: IntoRawFd transfers ownership from ChildStdin to File.
-        let mut sink = Output::File(unsafe { File::from_raw_fd(input_pipe.into_raw_fd()) });
-        let result = transfer::buffered(
-            &mut source,
-            &mut sink,
-            &mut display,
-            &mut Throttle::default(),
+    let mut input = monitor_display(&config, "input", matches!(side, "out" | "1"));
+    let mut output = monitor_display(&config, "output", matches!(side, "in" | "0"));
+    let cancel_input = Arc::new(AtomicBool::new(false));
+    let cancel_output = Arc::new(AtomicBool::new(false));
+    input.cancel = Some(cancel_input.clone());
+    output.cancel = Some(cancel_output.clone());
+
+    let status = thread::scope(|scope| {
+        let (tx, errors) = mpsc::channel();
+        let status = run_workers(
+            scope,
+            &mut child,
+            tx,
+            &errors,
+            move || feed_child(source, input_pipe, input),
+            move || drain_child(output_pipe, sink, output),
         );
-        if let Err(e) = result {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(e);
-            }
+
+        // A normal exit stops stdin, but stdout may still contain the last
+        // bytes of the command's output. Only cancel both on failure.
+        cancel_input.store(true, Ordering::Relaxed);
+        if status.is_err() {
+            cancel_output.store(true, Ordering::Relaxed);
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        sink.finish(false)?;
-        display.finish()
-    });
-    let reader = std::thread::spawn(move || -> io::Result<()> {
-        let mut display = Display::new(output_config);
-        // SAFETY: ChildStdout relinquishes the descriptor to this File.
-        let mut source = Input::File(unsafe { File::from_raw_fd(output_pipe.into_raw_fd()) });
-        let mut sink = Output::open(&display.config)?;
-        let mut throttle = Throttle::default();
-        #[cfg(target_os = "linux")]
-        let copied = transfer::kernel(&mut source, &mut sink, &mut display, &mut throttle);
-        #[cfg(not(target_os = "linux"))]
-        let copied = Ok(false);
-        match copied {
-            Ok(true) => {}
-            Ok(false) => transfer::buffered(&mut source, &mut sink, &mut display, &mut throttle)?,
-            Err(e) => return Err(e),
+        let status = status?;
+        // A write can fail even after the command has exited.
+        match errors.recv() {
+            Ok(error) => Err(error),
+            Err(_) => Ok(status),
         }
-        sink.finish(display.config.sparse)?;
-        display.finish()
-    });
-    let status = child.wait();
-    cancel.store(true, Ordering::Relaxed);
-    let write_result = writer
-        .join()
-        .map_err(|_| io::Error::other("input monitor thread failed"))?;
-    let read_result = reader
-        .join()
-        .map_err(|_| io::Error::other("output monitor thread failed"))?;
-    write_result?;
-    read_result?;
-    let status = status?;
-    use std::os::unix::process::ExitStatusExt;
+    })?;
     Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(1)))
+}
+
+#[cfg(unix)]
+fn monitor_display(config: &Config, name: &str, silent: bool) -> Display {
+    let mut config = config.clone();
+    if silent {
+        config.quiet = true;
+        config.numeric = false;
+        config.stats = false;
+    }
+    config.name.get_or_insert_with(|| name.into());
+    Display::new(config)
+}
+
+#[cfg(unix)]
+fn run_workers<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    child: &mut Child,
+    tx: mpsc::Sender<io::Error>,
+    errors: &mpsc::Receiver<io::Error>,
+    feed: impl FnOnce() -> io::Result<()> + Send + 'scope,
+    drain: impl FnOnce() -> io::Result<()> + Send + 'scope,
+) -> io::Result<ExitStatus> {
+    let input_errors = tx.clone();
+    thread::Builder::new()
+        .name("pv-input".into())
+        .spawn_scoped(scope, move || {
+            if let Err(e) = feed() {
+                let _ = input_errors.send(e);
+            }
+        })?;
+    thread::Builder::new()
+        .name("pv-output".into())
+        .spawn_scoped(scope, move || {
+            if let Err(e) = drain() {
+                let _ = tx.send(e);
+            }
+        })?;
+
+    // Neither a blocked stdin nor an idle child should hide a pump failure.
+    // Once both senders are gone we can wait for the child without polling.
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        match errors.recv_timeout(Duration::from_millis(50)) {
+            Ok(error) => return Err(error),
+            Err(RecvTimeoutError::Disconnected) => return child.wait(),
+            Err(RecvTimeoutError::Timeout) => continue,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn feed_child(mut source: Input, pipe: File, mut display: Display) -> io::Result<()> {
+    let mut sink = Output::File(pipe);
+    let result = transfer::buffered(
+        &mut source,
+        &mut sink,
+        &mut display,
+        &mut Throttle::default(),
+    );
+    if let Err(e) = result {
+        // A command such as head intentionally closes stdin early.
+        let cancelled =
+            e.kind() == io::ErrorKind::Interrupted && display.check_cancelled().is_err();
+        if !cancelled && e.kind() != io::ErrorKind::BrokenPipe {
+            return Err(e);
+        }
+    }
+    drop(sink);
+    display.finish()
+}
+
+#[cfg(unix)]
+fn drain_child(pipe: File, mut sink: Output, mut display: Display) -> io::Result<()> {
+    sink.truncate_named(&display.config)
+        .map_err(|e| crate::error::io_failure(2, "output truncate error", e))?;
+    let mut source = Input::File(pipe);
+    let mut throttle = Throttle::default();
+    #[cfg(target_os = "linux")]
+    let copied = transfer::kernel(&mut source, &mut sink, &mut display, &mut throttle)?;
+    #[cfg(not(target_os = "linux"))]
+    let copied = false;
+    if !copied {
+        transfer::buffered(&mut source, &mut sink, &mut display, &mut throttle)?;
+    }
+    sink.finish(display.config.sparse)?;
+    display.finish()
 }
 
 #[cfg(not(unix))]

@@ -3,11 +3,11 @@
 //! at the remaining data, so fallback continues from those offsets.
 use crate::cli::Config;
 use crate::display::Display;
-use std::fs::{File, OpenOptions};
+use crate::throttle::Throttle;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::time::{Duration, Instant};
 
 pub enum Input {
     File(File),
@@ -133,11 +133,13 @@ pub enum Output {
 }
 
 impl Output {
+    /// Validate the destination without destroying an existing file. Call
+    /// truncate_named once the source is ready, before the first write.
     pub fn open(config: &Config) -> io::Result<Self> {
         if config.discard {
             #[cfg(unix)]
             {
-                return OpenOptions::new()
+                return std::fs::OpenOptions::new()
                     .write(true)
                     .open("/dev/null")
                     .map(Self::File);
@@ -148,11 +150,7 @@ impl Output {
             }
         }
         if let Some(path) = &config.output {
-            return OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
+            return crate::paths::open_output(config, path)
                 .map(Self::File)
                 .map_err(|e| {
                     io::Error::new(
@@ -170,6 +168,17 @@ impl Output {
             Ok(Self::Stdout(io::stdout()))
         }
     }
+    pub fn truncate_named(&self, config: &Config) -> io::Result<()> {
+        if config.output.is_some() && !config.discard && self.regular() {
+            match self {
+                Self::File(file) => file.set_len(0)?,
+                #[cfg(not(unix))]
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn regular(&self) -> bool {
         match self {
             Self::File(f) => f.metadata().is_ok_and(|m| m.is_file()),
@@ -264,79 +273,11 @@ fn duplicate(fd: RawFd) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Before truncating any output, reject aliases (including hard links) of inputs.
-pub fn validate_paths(config: &Config) -> io::Result<()> {
-    let outputs = [
-        config.output.as_deref(),
-        config.store_and_forward.as_deref().filter(|p| *p != "-"),
-        config.pidfile.as_deref(),
-    ];
-    for (i, out) in outputs.iter().enumerate() {
-        let Some(out) = out else {
-            continue;
-        };
-        for input in &config.files {
-            if same_file(input, out)? {
-                return Err(io::Error::other(format!(
-                    "input and output refer to the same file: {out}"
-                )));
-            }
-        }
-        #[cfg(unix)]
-        {
-            let stdin = Input::open("-")?;
-            let Input::File(f) = stdin;
-            {
-                if let Ok(m) = std::fs::metadata(out) {
-                    use std::os::unix::fs::MetadataExt;
-                    let input = f.metadata()?;
-                    if input.is_file() && input.dev() == m.dev() && input.ino() == m.ino() {
-                        return Err(io::Error::other("output aliases standard input"));
-                    }
-                }
-            }
-        }
-        for other in outputs[..i].iter().flatten() {
-            if same_file(out, other)? {
-                return Err(io::Error::other(
-                    "output, spool and PID files must be distinct",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn same_file(a: &str, b: &str) -> io::Result<bool> {
-    if a == b {
-        return Ok(true);
-    }
-    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return Ok(false);
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(a.dev() == b.dev() && a.ino() == b.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        Ok(false)
-    }
-}
-
 /// Polling keeps elapsed time and rate output alive while either end stalls.
 #[cfg(unix)]
 pub fn wait_ready(fd: RawFd, events: i16, display: &mut Display) -> io::Result<()> {
     loop {
-        if display
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Ok(());
-        }
+        display.check_cancelled()?;
         let mut poll = libc::pollfd {
             fd,
             events,
@@ -345,60 +286,18 @@ pub fn wait_ready(fd: RawFd, events: i16, display: &mut Display) -> io::Result<(
         let millis = (display.config.interval * 1000.0).clamp(1.0, 100.0) as i32;
         // SAFETY: poll points to exactly one initialized pollfd for this call.
         let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result < 0 {
+            // Rendering can change errno, so capture it immediately.
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
         display.tick(false)?;
+        display.check_cancelled()?;
         if result > 0 {
             return Ok(());
         }
-        if result < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-            return Err(io::Error::last_os_error());
-        }
-    }
-}
-
-pub struct Throttle {
-    start: Instant,
-    units: u64,
-    first: bool,
-}
-impl Default for Throttle {
-    fn default() -> Self {
-        Self {
-            start: Instant::now(),
-            units: 0,
-            first: true,
-        }
-    }
-}
-impl Throttle {
-    pub fn before(&mut self, amount: u64, display: &mut Display) -> io::Result<()> {
-        if self.first {
-            self.start = Instant::now();
-            self.first = false;
-        }
-        self.units = self
-            .units
-            .checked_add(amount)
-            .ok_or_else(|| io::Error::other("transfer counter overflow"))?;
-        if display.config.limit == 0 {
-            return Ok(());
-        }
-        let initial_rate = display.config.limit;
-        while display.config.limit > 0 {
-            // A remote update can release a throttled transfer immediately.
-            if display.config.limit != initial_rate {
-                self.start = Instant::now();
-                self.units = amount;
-                break;
-            }
-            let remaining = self.units as f64 / display.config.limit as f64
-                - self.start.elapsed().as_secs_f64();
-            if remaining <= 0.0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs_f64(remaining.clamp(0.0, 0.05)));
-            display.tick(false)?;
-        }
-        Ok(())
     }
 }
 
@@ -430,14 +329,7 @@ pub fn buffered(
     let mut reported_error = false;
     let mut consecutive_errors = 0u64;
     loop {
-        let remaining = if display.config.stop_at_size {
-            display
-                .config
-                .total
-                .map(|n| n.saturating_sub(display.units))
-        } else {
-            None
-        };
+        let remaining = display.remaining();
         if remaining == Some(0) {
             break;
         }
@@ -459,13 +351,7 @@ pub fn buffered(
         if !input_regular {
             wait_ready(input.fd(), libc::POLLIN, display)?;
         }
-        if display
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            break;
-        }
+        display.check_cancelled()?;
         #[cfg(target_os = "linux")]
         let read = if display.config.direct_io && input_regular {
             direct_tail(input.fd(), buffer.as_ptr(), max_read, || {
@@ -669,15 +555,7 @@ pub fn kernel(
         if display.config.no_splice {
             return Ok(false);
         }
-        let remaining = if display.config.stop_at_size {
-            display
-                .config
-                .total
-                .map(|n| n.saturating_sub(display.units))
-                .unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
+        let remaining = display.remaining().unwrap_or(u64::MAX);
         if remaining == 0 {
             return Ok(true);
         }

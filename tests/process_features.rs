@@ -219,3 +219,76 @@ fn pipe_capacity_option_also_applies_to_buffered_copy() {
     assert!(child.wait().unwrap().success());
     assert_eq!(capacity, 4096);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn monitor_reaps_idle_child_on_write_failure() {
+    let dir = TempDir::new().unwrap();
+    let pidfile = dir.path().join("child");
+    pv().args([
+        "-q",
+        "-C",
+        "-M",
+        "out",
+        "-o",
+        "/dev/full",
+        "--",
+        "sh",
+        "-c",
+        "echo $$ > \"$1\"; printf payload; exec sleep 5",
+        "sh",
+    ])
+    .arg(&pidfile)
+    .timeout(Duration::from_secs(2))
+    .assert()
+    .code(16);
+    let pid = std::fs::read_to_string(pidfile).unwrap();
+    assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+}
+
+#[test]
+fn monitor_reports_output_failure_before_running_command() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ran");
+    pv().args(["-q", "-M", "out", "-o"])
+        .arg(dir.path())
+        .args(["--", "touch"])
+        .arg(&marker)
+        .timeout(Duration::from_secs(2))
+        .assert()
+        .code(2);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn monitor_drains_output_on_nonzero_exit() {
+    pv().args(["-q", "-M", "both", "--", "sh", "-c", "printf final; exit 7"])
+        .timeout(Duration::from_secs(2))
+        .assert()
+        .code(7)
+        .stdout("final");
+}
+
+#[test]
+fn monitor_exits_while_upstream_is_still_open() {
+    let mut pv = Process::new(assert_cmd::cargo::cargo_bin("pv"))
+        .args(["-q", "-M", "both", "--", "sh", "-c", "exit 9"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the write end alive. A monitor waiting for EOF here would hang.
+    let _upstream = pv.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = pv.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(9));
+            break;
+        }
+        if Instant::now() >= deadline {
+            pv.kill().unwrap();
+            pv.wait().unwrap();
+            panic!("monitor waited for upstream after command exited");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

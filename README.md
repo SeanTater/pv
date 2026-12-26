@@ -37,6 +37,28 @@ capabilities with remaining differences.
 | Descriptor watching | `-d PID[:FD]`, multiple targets, `=NAME`, `@LISTFILE` | Linux `/proc` only; aggregates watched descriptors into one byte counter; line-mode watching is rejected |
 | Process control | `-P`, `-R`, `-Q` | Live rate-change/query tests. Private IPC between normal-transfer or watch-mode **Rust pv** instances; cannot control/query upstream pv |
 
+## Streaming and file safety
+
+PV opens inputs in order and closes each before opening the next. A later
+FIFO cannot block delivery of an earlier file. With an explicit size and
+`-S`, PV stops before opening any subsequent input. Automatic line totals
+require a preliminary scan of regular files. Supply `-s` to skip that pass.
+
+On Unix, PV checks regular files by device and inode, including inherited
+stdout and hard links. Use `pv -o destination source` when you want PV to
+check the files before truncation. A shell can truncate `> destination`
+before PV starts. Avoid replacing paths during a transfer because checks
+across multiple paths are not atomic.
+
+In monitor mode, PV checks the output before running the command and waits
+for a successful launch before truncating an existing named output. A failed
+transfer stops and reaps the direct child. Descendants are outside this
+supervision. On normal exit PV drains the child's remaining output.
+
+Rate limiting shares a schedule across input files. After a stall, at most
+100 ms of unused bandwidth carries forward. A remote rate change resets
+the schedule.
+
 Transfer errors produce nonzero exits, including final flush failures. Interrupted
 I/O retries; partial writes count only bytes actually written. Non-seekable read
 errors fail instead of spinning under `-E`. Seekable input recovery advances past
