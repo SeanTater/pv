@@ -1,132 +1,173 @@
+#[cfg(unix)]
+mod monitored_child;
 use crate::cli::Config;
 #[cfg(unix)]
 use crate::{
     display::Display,
-    transfer::{self, Input, Output, Throttle},
+    throttle::Throttle,
+    transfer::{self, Input, Output},
 };
 #[cfg(unix)]
-use std::io;
+use monitored_child::MonitoredChild;
+#[cfg(unix)]
+use std::{
+    fs::File,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
 #[cfg(unix)]
 pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::fs::File;
-    use std::os::fd::{FromRawFd, IntoRawFd};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    use std::time::{Duration, Instant};
+    use std::os::unix::process::ExitStatusExt;
+
     let Some(command) = config.files.first() else {
         return Err("--monitor requires -- COMMAND [ARGS]".into());
     };
-    let mut child = Command::new(command)
-        .args(&config.files[1..])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            crate::error::io_failure(2, &format!("cannot start monitored command '{command}'"), e)
-        })?;
-    let input_pipe = child.stdin.take().unwrap();
-    let output_pipe = child.stdout.take().unwrap();
+    let source = Input::open("-")?;
+    let sink =
+        Output::open(&config).map_err(|e| crate::error::io_failure(2, "output open error", e))?;
+    crate::paths::check_pair(&source, &sink)?;
+    let (child, input_pipe, output_pipe) = MonitoredChild::spawn(command, &config.files[1..])?;
+
     let side = config.monitor.as_deref().unwrap();
-    let mut input_config = config.clone();
-    if matches!(side, "out" | "1") {
-        input_config.quiet = true;
-        input_config.numeric = false;
-        input_config.stats = false;
-    }
-    let mut output_config = config.clone();
-    if matches!(side, "in" | "0") {
-        output_config.quiet = true;
-        output_config.numeric = false;
-        output_config.stats = false;
-    }
-    input_config.name.get_or_insert_with(|| "input".into());
-    output_config.name.get_or_insert_with(|| "output".into());
-    let cancel = Arc::new(AtomicBool::new(false));
-    let input_cancel = cancel.clone();
-    let writer = std::thread::spawn(move || -> io::Result<()> {
-        let mut display = Display::new(input_config);
-        display.cancel = Some(input_cancel);
-        let mut source = Input::open("-")?;
-        // SAFETY: IntoRawFd transfers ownership from ChildStdin to File.
-        let mut sink = Output::File(unsafe { File::from_raw_fd(input_pipe.into_raw_fd()) });
-        let result = transfer::buffered(
-            &mut source,
-            &mut sink,
-            &mut display,
-            &mut Throttle::default(),
-        );
-        if let Err(e) = result {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(e);
-            }
+    let mut input = monitor_display(&config, "input", matches!(side, "out" | "1"));
+    let mut output = monitor_display(&config, "output", matches!(side, "in" | "0"));
+    let cancel_input = Arc::new(AtomicBool::new(false));
+    let cancel_output = Arc::new(AtomicBool::new(false));
+    input.cancel = Some(cancel_input.clone());
+    output.cancel = Some(cancel_output.clone());
+
+    let result = thread::scope(|scope| {
+        let (tx, errors) = mpsc::channel();
+        let result = start_workers(
+            scope,
+            tx,
+            move || feed_child(source, input_pipe, input),
+            move || drain_child(output_pipe, sink, output),
+        )
+        .and_then(|()| supervise(&child, errors, &cancel_input));
+        if result.is_err() {
+            cancel_input.store(true, Ordering::Relaxed);
+            cancel_output.store(true, Ordering::Relaxed);
         }
-        sink.finish(false)?;
-        display.finish()
+        // Reap the direct child even if a worker failed to start.
+        child.finish(result)
     });
-    let reader = std::thread::spawn(move || -> io::Result<()> {
-        let mut display = Display::new(output_config);
-        // SAFETY: ChildStdout relinquishes the descriptor to this File.
-        let mut source = Input::File(unsafe { File::from_raw_fd(output_pipe.into_raw_fd()) });
-        let mut sink = Output::open(&display.config)?;
-        let mut throttle = Throttle::default();
-        #[cfg(target_os = "linux")]
-        let copied = transfer::kernel(&mut source, &mut sink, &mut display, &mut throttle);
-        #[cfg(not(target_os = "linux"))]
-        let copied = Ok(false);
-        match copied {
-            Ok(true) => {}
-            Ok(false) => transfer::buffered(&mut source, &mut sink, &mut display, &mut throttle)?,
-            Err(e) => return Err(e),
-        }
-        sink.finish(display.config.sparse)?;
-        display.finish()
-    });
-    let status = loop {
-        if let Some(signal) = crate::signal::received() {
-            // A separate process group lets cancellation include descendants
-            // that inherited the monitored command's pipe descriptors.
-            let group = -(child.id() as libc::pid_t);
-            unsafe {
-                libc::kill(group, signal);
-            }
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                if child.try_wait()?.is_some() || Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            // Reap stubborn descendants as well as a signal-ignoring leader.
-            unsafe {
-                libc::kill(group, libc::SIGKILL);
-            }
-            break child.wait();
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Err(error) => break Err(error),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    };
-    cancel.store(true, Ordering::Relaxed);
-    let write_result = writer
-        .join()
-        .map_err(|_| io::Error::other("input monitor thread failed"))?;
-    let read_result = reader
-        .join()
-        .map_err(|_| io::Error::other("output monitor thread failed"))?;
     crate::signal::check()?;
-    write_result?;
-    read_result?;
-    let status = status?;
-    use std::os::unix::process::ExitStatusExt;
+    let status = result?;
     Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(1)))
+}
+
+#[cfg(unix)]
+fn monitor_display(config: &Config, name: &str, silent: bool) -> Display {
+    let mut config = config.clone();
+    if silent {
+        config.quiet = true;
+        config.numeric = false;
+        config.stats = false;
+    }
+    config.name.get_or_insert_with(|| name.into());
+    Display::new(config)
+}
+
+#[cfg(unix)]
+fn start_workers<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    tx: mpsc::Sender<io::Error>,
+    feed: impl FnOnce() -> io::Result<()> + Send + 'scope,
+    drain: impl FnOnce() -> io::Result<()> + Send + 'scope,
+) -> io::Result<()> {
+    let input_errors = tx.clone();
+    thread::Builder::new()
+        .name("pv-input".into())
+        .spawn_scoped(scope, move || {
+            if let Err(e) = feed() {
+                let _ = input_errors.send(e);
+            }
+        })?;
+    thread::Builder::new()
+        .name("pv-output".into())
+        .spawn_scoped(scope, move || {
+            if let Err(e) = drain() {
+                let _ = tx.send(e);
+            }
+        })?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn supervise(
+    child: &MonitoredChild,
+    errors: mpsc::Receiver<io::Error>,
+    cancel_input: &AtomicBool,
+) -> io::Result<()> {
+    const POLL: Duration = Duration::from_millis(25);
+    let mut drained = false;
+    loop {
+        crate::signal::check()?;
+        if child.exited()? {
+            // Stop reading upstream but preserve the last bytes of stdout.
+            cancel_input.store(true, Ordering::Relaxed);
+            if drained {
+                return Ok(());
+            }
+        }
+        if drained {
+            // Commands can close both pipes and keep running.
+            thread::sleep(POLL);
+        } else {
+            match errors.recv_timeout(POLL) {
+                Ok(error) => return Err(error),
+                Err(RecvTimeoutError::Disconnected) => drained = true,
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn feed_child(mut source: Input, pipe: File, mut display: Display) -> io::Result<()> {
+    let mut sink = Output::File(pipe);
+    let result = transfer::buffered(
+        &mut source,
+        &mut sink,
+        &mut display,
+        &mut Throttle::default(),
+    );
+    if let Err(e) = result {
+        // A command such as head intentionally closes stdin early.
+        let cancelled =
+            e.kind() == io::ErrorKind::Interrupted && display.check_cancelled().is_err();
+        if !cancelled && e.kind() != io::ErrorKind::BrokenPipe {
+            return Err(e);
+        }
+    }
+    drop(sink);
+    display.finish()
+}
+
+#[cfg(unix)]
+fn drain_child(pipe: File, mut sink: Output, mut display: Display) -> io::Result<()> {
+    sink.truncate_named(&display.config)
+        .map_err(|e| crate::error::io_failure(2, "output truncate error", e))?;
+    let mut source = Input::File(pipe);
+    let mut throttle = Throttle::default();
+    #[cfg(target_os = "linux")]
+    let copied = transfer::kernel(&mut source, &mut sink, &mut display, &mut throttle)?;
+    #[cfg(not(target_os = "linux"))]
+    let copied = false;
+    if !copied {
+        transfer::buffered(&mut source, &mut sink, &mut display, &mut throttle)?;
+    }
+    sink.finish(display.config.sparse)?;
+    display.finish()
 }
 
 #[cfg(not(unix))]

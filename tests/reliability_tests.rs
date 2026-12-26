@@ -178,6 +178,7 @@ fn temporary_staging_and_ipc_are_cleaned_on_success_and_output_failure() {
 #[test]
 fn unreadable_input_reports_failure_without_truncating_a_missing_output() {
     use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }

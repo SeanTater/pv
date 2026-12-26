@@ -204,6 +204,7 @@ fn pipe_capacity_option_also_applies_to_buffered_copy() {
     let started = Instant::now();
     let mut capacity = 0;
     while started.elapsed() < Duration::from_millis(300) {
+        // SAFETY: The child stdout pipe is live. F_GETPIPE_SZ takes no third argument.
         capacity = unsafe {
             libc::fcntl(
                 child.stdout.as_ref().unwrap().as_raw_fd(),
@@ -218,4 +219,154 @@ fn pipe_capacity_option_also_applies_to_buffered_copy() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert_eq!(capacity, 4096);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn monitor_reaps_idle_child_on_write_failure() {
+    let dir = TempDir::new().unwrap();
+    let pidfile = dir.path().join("child");
+    pv().args([
+        "-q",
+        "-C",
+        "-M",
+        "out",
+        "-o",
+        "/dev/full",
+        "--",
+        "sh",
+        "-c",
+        "echo $$ > \"$1\"; printf payload; exec sleep 5",
+        "sh",
+    ])
+    .arg(&pidfile)
+    .timeout(Duration::from_secs(2))
+    .assert()
+    .code(16);
+    let pid = std::fs::read_to_string(pidfile).unwrap();
+    assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+}
+
+#[test]
+fn monitor_reports_output_failure_before_running_command() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ran");
+    pv().args(["-q", "-M", "out", "-o"])
+        .arg(dir.path())
+        .args(["--", "touch"])
+        .arg(&marker)
+        .timeout(Duration::from_secs(2))
+        .assert()
+        .code(2);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn monitor_drains_output_on_nonzero_exit() {
+    pv().args(["-q", "-M", "both", "--", "sh", "-c", "printf final; exit 7"])
+        .timeout(Duration::from_secs(2))
+        .assert()
+        .code(7)
+        .stdout("final");
+}
+
+#[test]
+fn monitor_exits_while_upstream_is_still_open() {
+    let mut pv = Process::new(assert_cmd::cargo::cargo_bin("pv"))
+        .args(["-q", "-M", "both", "--", "sh", "-c", "exit 9"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the write end alive. A monitor waiting for EOF here would hang.
+    let _upstream = pv.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = pv.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(9));
+            break;
+        }
+        if Instant::now() >= deadline {
+            pv.kill().unwrap();
+            pv.wait().unwrap();
+            panic!("monitor waited for upstream after command exited");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn signal_monitor(script: &str, signal: i32) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    use std::os::unix::process::CommandExt;
+    let mut command = Process::new(assert_cmd::cargo::cargo_bin("pv"));
+    // A background test runner may have inherited SIG_IGN from its shell.
+    // SAFETY: signal is async-signal-safe and only affects the child.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut monitor = command
+        .current_dir(dir.path())
+        .args(["-q", "-M", "both", "--", "sh", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut sent = false;
+    while Instant::now() < deadline {
+        if !sent && dir.path().join("ready").exists() {
+            // SAFETY: the monitor is our own unreaped child.
+            assert_eq!(unsafe { libc::kill(monitor.id() as i32, signal) }, 0);
+            sent = true;
+        }
+        if let Some(status) = monitor.try_wait().unwrap() {
+            assert!(sent, "command exited before signalling readiness");
+            assert_eq!(status.code(), Some(128 + signal));
+            return dir;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    panic!("monitor did not handle signal {signal}");
+}
+
+#[test]
+fn monitor_forwards_termination_signals() {
+    for (signal, name) in [
+        (libc::SIGINT, "INT"),
+        (libc::SIGTERM, "TERM"),
+        (libc::SIGHUP, "HUP"),
+    ] {
+        let script = format!("trap 'touch seen; exit' {name}; touch ready; sleep 5");
+        let dir = signal_monitor(&script, signal);
+        assert!(dir.path().join("seen").exists(), "missing {name} trap");
+    }
+}
+
+#[test]
+fn monitor_stops_descendants_holding_stdout_after_leader_exit() {
+    // The shell exits immediately. Its background command ignores TERM and
+    // keeps the output pipe open, forcing escalation to the whole group.
+    let dir = signal_monitor(
+        r#"(trap '' TERM; touch ready; exec sleep 5) & echo $! > pid; exit 0"#,
+        libc::SIGTERM,
+    );
+    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // A grandchild may remain a zombie until its new parent reaps it.
+    // SAFETY: Signal zero checks for a process without delivering a signal.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.contains(") Z "))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "descendant {pid} survived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

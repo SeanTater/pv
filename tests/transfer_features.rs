@@ -132,7 +132,7 @@ fn byte_and_line_stop_leave_unconsumed_input_for_next_reader() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn hardlink_output_alias_is_not_truncated() {
     let dir = TempDir::new().unwrap();
@@ -164,14 +164,14 @@ fn unsupported_kernel_input_falls_back_without_losing_bytes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn staged_kernel_bytes_are_preserved_when_output_requires_buffered_fallback() {
-    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
     use std::process::{Command as Process, Stdio};
     let mut input = NamedTempFile::new().unwrap();
     let data: Vec<_> = (0..300_003).map(|i| (i % 251) as u8).collect();
     input.write_all(&data).unwrap();
     let (writer, reader) = UnixDatagram::pair().unwrap();
-    let output = unsafe { std::fs::File::from_raw_fd(writer.into_raw_fd()) };
+    let output = std::fs::File::from(OwnedFd::from(writer));
     let mut child = Process::new(assert_cmd::cargo::cargo_bin("pv"))
         .args(["-q"])
         .arg(input.path())
@@ -243,4 +243,20 @@ fn formatted_last_written_alone_selects_buffered_copy() {
         .assert()
         .success()
         .stderr("two\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn character_device_copy_honors_stop_and_reports_output_errors() {
+    let input = NamedTempFile::new().unwrap();
+    input.as_file().set_len(2_000_000).unwrap();
+    pv().args(["-nb", "-S", "-s", "1100003", "-o", "/dev/null"])
+        .arg(input.path())
+        .assert()
+        .success()
+        .stderr("1100003\n");
+    pv().args(["-q", "-o", "/dev/full"])
+        .arg(input.path())
+        .assert()
+        .code(16);
 }

@@ -34,6 +34,7 @@ fn start(dir: &TempDir, flags: &[&str]) -> Running {
         .stderr(Stdio::piped());
     // The test harness may inherit SIGINT=ignored from a launcher. Give each
     // child the normal disposition so this contract always exercises SIGINT.
+    // SAFETY: The child only calls async-signal-safe signal before exec.
     unsafe {
         command.pre_exec(|| {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -48,6 +49,7 @@ fn start(dir: &TempDir, flags: &[&str]) -> Running {
     child
 }
 fn terminate(mut child: Running, signal: i32) -> std::process::Output {
+    // SAFETY: The child is unreaped, so its PID cannot have been recycled.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, signal) }, 0);
     wait_until(|| child.0.try_wait().unwrap().is_some());
     let status = child.0.wait().unwrap();
@@ -83,6 +85,7 @@ fn terminate(mut child: Running, signal: i32) -> std::process::Output {
 fn no_socket(dir: &TempDir) {
     let ipc = dir
         .path()
+        // SAFETY: geteuid takes no arguments and has no preconditions.
         .join(format!("pv-rust-{}", unsafe { libc::geteuid() }));
     assert_eq!(fs::read_dir(ipc).unwrap().count(), 0, "IPC socket leaked");
 }
@@ -194,6 +197,7 @@ fn cancelling_monitor_reaps_its_command_group() {
     let output = terminate(child, libc::SIGTERM);
     assert!(output.stdout.is_empty());
     assert_eq!(
+        // SAFETY: Signal zero checks for a process without delivering a signal.
         unsafe { libc::kill(pid, 0) },
         -1,
         "monitored command survived"
@@ -213,6 +217,7 @@ fn cancellation_releases_its_cursor_registry_row() {
         ws_ypixel: 0,
     };
     assert_eq!(
+        // SAFETY: Both descriptor slots are writable and the winsize lives through openpty.
         unsafe {
             libc::openpty(
                 &mut master,
@@ -224,6 +229,7 @@ fn cancellation_releases_its_cursor_registry_row() {
         },
         0
     );
+    // SAFETY: Successful openpty transferred ownership of the master descriptor.
     let mut master = unsafe { File::from_raw_fd(master) };
     // Keep draining the PTY even if this test thread is descheduled. Progress
     // must not fill the terminal buffer and turn a cleanup test into a stall.
@@ -238,6 +244,7 @@ fn cancellation_releases_its_cursor_registry_row() {
             }
         }
     });
+    // SAFETY: The slave is the other fresh descriptor returned by openpty.
     let slave = unsafe { File::from_raw_fd(slave) };
     let mut child = Running(
         Command::new(assert_cmd::cargo::cargo_bin("pv"))
@@ -251,6 +258,7 @@ fn cancellation_releases_its_cursor_registry_row() {
     );
     let ipc = dir
         .path()
+        // SAFETY: geteuid takes no arguments and has no preconditions.
         .join(format!("pv-rust-{}", unsafe { libc::geteuid() }));
     let registry = || {
         fs::read_dir(&ipc)
@@ -262,6 +270,7 @@ fn cancellation_releases_its_cursor_registry_row() {
     wait_until(|| {
         registry().is_some_and(|path| fs::read_to_string(path).is_ok_and(|rows| !rows.is_empty()))
     });
+    // SAFETY: The child is unreaped, so its PID cannot have been recycled.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
     wait_until(|| child.0.try_wait().unwrap().is_some());
     assert_eq!(child.0.wait().unwrap().code(), Some(143));
@@ -282,6 +291,7 @@ fn inherited_ignored_interrupt_is_respected() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: The child only calls async-signal-safe signal before exec.
     unsafe {
         command.pre_exec(|| {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
@@ -293,6 +303,7 @@ fn inherited_ignored_interrupt_is_respected() {
         fs::read_to_string(&pidfile)
             .is_ok_and(|text| text.trim().parse::<u32>() == Ok(child.0.id()))
     });
+    // SAFETY: The child is unreaped, so its PID cannot have been recycled.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGINT) }, 0);
     child
         .0

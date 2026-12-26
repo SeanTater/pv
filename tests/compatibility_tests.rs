@@ -168,11 +168,8 @@ fn buffered_final_write_failure_is_reported() {
 }
 
 /// CI explicitly pins the reference version. Developers can opt in with PV_REFERENCE.
-#[test]
-fn differential_payload_and_numeric_contracts() {
-    let Some(reference) = std::env::var_os("PV_REFERENCE") else {
-        return;
-    };
+fn upstream() -> Option<std::ffi::OsString> {
+    let reference = std::env::var_os("PV_REFERENCE")?;
     let version = std::process::Command::new(&reference)
         .arg("--version")
         .output()
@@ -181,30 +178,87 @@ fn differential_payload_and_numeric_contracts() {
         String::from_utf8_lossy(&version.stdout).starts_with("pv 1.12.0"),
         "reference must be pv 1.12.0"
     );
-    for (args, input) in [
-        (vec!["-n", "-b"], b"abc".to_vec()),
-        (vec!["-0", "-n", "-b"], b"a\0b\0".to_vec()),
-        (vec!["-n", "-s", "6"], b"abc".to_vec()),
-        (vec!["-q", "-s", "3", "-S"], b"abcdef".to_vec()),
-        (vec!["-n", "-F", "{\"bytes\":%b}"], b"abc".to_vec()),
-    ] {
-        let rust = pv()
-            .args(&args)
-            .write_stdin(input.clone())
-            .output()
-            .unwrap();
-        let original = Command::new(&reference)
-            .args(&args)
-            .write_stdin(input)
-            .output()
-            .unwrap();
+    Some(reference)
+}
+
+#[test]
+fn differential_failures_preserve_status_and_partial_output() {
+    let Some(reference) = upstream() else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    let cases: &[&[&str]] = &[
+        &["--size", "NaN"],
+        &["--interval", "NaN"],
+        &["--not-an-option"],
+        &["-q", missing],
+        &["-q", missing, "-"],
+        &["-q", "-", missing],
+    ];
+    for &args in cases {
+        let run = |mut cmd: Command| {
+            cmd.args(args)
+                .timeout(Duration::from_secs(5))
+                .write_stdin("readable")
+                .output()
+                .unwrap()
+        };
+        let rust = run(pv());
+        let original = run(Command::new(&reference));
+        // The diagnostic wording differs between clap and upstream getopt.
+        assert!(matches!(original.status.code(), Some(2 | 64)), "{args:?}");
+        assert_eq!(rust.status.code(), original.status.code(), "{args:?}");
+        assert_eq!(rust.stdout, original.stdout, "partial payload for {args:?}");
+    }
+}
+
+#[test]
+fn differential_payload_and_numeric_contracts() {
+    let Some(reference) = upstream() else {
+        return;
+    };
+    // Keep the records deterministic. Timers, transfer rates and terminal
+    // control sequences are covered separately, without bytewise comparison.
+    let records = b"a\nb\0c\nd\0e";
+    let cases: &[(&[&str], &[u8])] = &[
+        (&["-n", "-b"], b"abc"),
+        (&["-0", "-n", "-b"], b"a\0b\0"),
+        (&["-n", "-s", "6"], b"abc"),
+        (&["-q", "-s", "3", "-S"], b"abcdef"),
+        (&["-n", "-F", "{\"bytes\":%b}"], b"abc"),
+        (&["-nb"], b""),
+        (&["-nbW"], b""),
+        (&["-nbW"], records),
+        (&["-nb", "-D", "60"], records),
+        (&["-nb8"], records),
+        (&["-nbX"], records),
+        (&["-nb", "-U", "-"], records),
+        (&["--numeric", "--bytes", "--line-mode"], records),
+        (&["-nb0"], records),
+        (&["-n", "-s", "20", "-l"], records),
+        (&["-n", "-s", "20", "-0"], records),
+        (&["-qSl", "-s", "1"], records),
+        (&["-qS0", "-s", "1"], records),
+        (&["-qSC", "-s", "4", "-B", "3"], records),
+        (&["--quiet", "--stop-at-size", "--size", "4"], records),
+    ];
+    for &(args, input) in cases {
+        let run = |mut cmd: Command| {
+            let output = cmd
+                .args(args)
+                .timeout(Duration::from_secs(5))
+                .write_stdin(input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            output
+        };
+        let rust = run(pv());
+        let original = run(Command::new(&reference));
         assert_eq!(rust.stdout, original.stdout, "payload for {args:?}");
         assert_eq!(rust.stderr, original.stderr, "numeric output for {args:?}");
-        assert_eq!(
-            rust.status.code(),
-            original.status.code(),
-            "status for {args:?}"
-        );
     }
 }
 

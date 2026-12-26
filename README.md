@@ -110,7 +110,7 @@ for installation of the man page, architecture, and contribution checks.
 | Transfer and CLI | stdin, ordered files, `-`, long options, `-V`, `-s SIZE -S`, `-0` implying line mode | Differential payload/numeric tests against 1.12.0; input/output aliases rejected before truncation |
 | Numeric output | `-n`, raw byte/line/bit counts, timer/rate fields, custom formats | Pinned differential fixtures; no unit suffixes in numeric counters |
 | Display lifecycle | `-q`, `-f`, `-W`, `-D`, `-i`, names, widths | Real pseudo-terminal tests cover stalled input and wait; delay never sleeps the transfer |
-| Buffer and copy paths | `-B`, `-C`, Linux `splice` / `copy_file_range`, best-effort `-J` | Binary boundary tests, kernel fallback tests, benchmark integrity checks |
+| Buffer and copy paths | `-B`, `-C`, Linux `splice`, `sendfile`, `copy_file_range`, best-effort `-J` | Binary boundary tests, kernel fallback tests, benchmark integrity checks |
 | Rates and reporting | `-r`, `-a`, `-m`, `-e`, `-I`, `-v` / `--stats` | Rolling-window unit tests; byte statistics remain byte rates in line mode |
 | Buffer inspection | `-T`, `-A`, `%T`, `%nA`, `%L` | Last-written content tests; inspected data uses buffered copying. `%T` can report the kernel transfer method |
 | Additional display | `-8`, `-k`, gauge, four bar styles, cursor, extra display, ConEmu state | Cursor coordination tested with two processes on a pseudo-terminal; visual styling is not byte-for-byte upstream output |
@@ -119,6 +119,34 @@ for installation of the man page, architecture, and contribution checks.
 | Process monitoring | `-M in\|out\|both -- COMMAND ARGS...` | Unix input/output monitoring tests preserve payload and command exit status |
 | Descriptor watching | `-d PID[:FD]`, multiple targets, `=NAME`, `@LISTFILE` | Linux `/proc` only; aggregates watched descriptors into one byte counter; line-mode watching is rejected |
 | Process control | `-P`, `-R`, `-Q` | Live rate-change/query tests. Private IPC between normal-transfer or watch-mode **Rust pv** instances; cannot control/query upstream pv |
+
+## Streaming and file safety
+
+PV opens inputs in order and closes each before opening the next. A later
+FIFO cannot block delivery of an earlier file. With an explicit size and
+`-S`, PV stops before opening any subsequent input. Automatic line totals
+require a preliminary scan of regular files. Supply `-s` to skip that pass.
+
+PV checks regular files by device and inode on Unix and by volume serial
+number and file index on Windows. Checks include inherited stdout and hard links. Use `pv -o destination source` when you want PV to
+check the files before truncation. A shell can truncate `> destination`
+before PV starts. Avoid replacing paths during a transfer because checks
+across multiple paths are not atomic.
+
+In monitor mode, PV checks the output before running the command and waits
+for a successful launch before truncating an existing named output. A failed
+transfer stops the command's process group and reaps the direct child.
+On normal exit PV drains the child's remaining output.
+
+On Unix, `SIGINT`, `SIGTERM`, and `SIGHUP` interrupt an ordinary transfer
+with exit status 128 plus the signal number. In monitor mode PV forwards the signal to the command's
+process group and returns 128 plus the signal number. Transfer failures
+use `SIGTERM` for cleanup. In both cases PV sends `SIGKILL` to the group
+after 200 ms. Descendants that leave the group are outside PV's control.
+
+Rate limiting shares a schedule across input files. After a stall, at most
+100 ms of unused bandwidth carries forward. A remote rate change resets
+the schedule.
 
 Transfer errors produce nonzero exits, including final flush failures. Interrupted
 I/O retries; partial writes count only bytes actually written. Non-seekable read

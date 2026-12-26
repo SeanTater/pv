@@ -30,6 +30,7 @@ mod unix {
     }
     impl Drop for Lock<'_> {
         fn drop(&mut self) {
+            // SAFETY: The guard borrows the locked file until after LOCK_UN.
             unsafe {
                 libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
             }
@@ -48,6 +49,7 @@ mod unix {
             if unsafe { libc::fstat(2, stat.as_mut_ptr()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: Successful fstat initialized the stat buffer.
             let stat = unsafe { stat.assume_init() };
             let path = crate::control::directory()?.join(format!("tty-{}.rows", stat.st_rdev));
             let file = OpenOptions::new()
@@ -60,6 +62,7 @@ mod unix {
                 .open(path)?;
             let meta = file.metadata()?;
             if !meta.is_file()
+                // SAFETY: geteuid takes no arguments and has no preconditions.
                 || meta.uid() != unsafe { libc::geteuid() }
                 || meta.mode() & 0o077 != 0
             {
@@ -69,7 +72,9 @@ mod unix {
                 ));
             }
             let height = height.unwrap_or_else(|| {
+                // SAFETY: winsize consists of integers that permit zero.
                 let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+                // SAFETY: TIOCGWINSZ receives a writable winsize for the duration of ioctl.
                 if unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_row > 0 {
                     size.ws_row
                 } else {
@@ -97,6 +102,7 @@ mod unix {
                     key.split(':')
                         .next()
                         .and_then(|p| p.parse::<i32>().ok())
+                        // SAFETY: Signal zero checks for a process without delivering a signal.
                         .is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
                 })
                 .map(str::to_owned)
@@ -167,6 +173,7 @@ impl Cursor {
 pub fn dimensions() -> Option<(u16, u16)> {
     #[cfg(unix)]
     {
+        // SAFETY: winsize consists of integers that permit zero.
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         // SAFETY: ioctl writes into an initialized, live winsize structure.
         if unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut size) } == 0

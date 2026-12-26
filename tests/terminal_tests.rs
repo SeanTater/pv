@@ -13,8 +13,8 @@ fn pty() -> (File, File) {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: openpty initializes the descriptors and reads a live winsize.
     assert_eq!(
+        // SAFETY: Both descriptor slots are writable and the winsize lives through openpty.
         unsafe {
             libc::openpty(
                 &mut master,
@@ -26,6 +26,7 @@ fn pty() -> (File, File) {
         },
         0
     );
+    // SAFETY: Successful openpty returned two distinct, owned descriptors.
     unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
 }
 
@@ -38,6 +39,7 @@ fn read_available(master: &mut File, duration: Duration) -> Vec<u8> {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: poll receives a writable array of exactly one pollfd.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut buf = [0; 4096];
             match master.read(&mut buf) {

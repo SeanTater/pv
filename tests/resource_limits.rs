@@ -11,6 +11,7 @@ type Resource = libc::__rlimit_resource_t;
 type Resource = libc::c_int;
 
 fn bounded(mut command: Command, resource: Resource, limit: u64) -> Output {
+    // SAFETY: The Linux child sets its own limits from a stack value without allocating or locking.
     unsafe {
         command.pre_exec(move || {
             let value = libc::rlimit {
@@ -114,11 +115,10 @@ fn descriptor_exhaustion_is_a_reported_access_failure() {
     let input = dir.path().join("input");
     std::fs::write(&input, b"payload").unwrap();
     let mut command = pv();
-    command.arg("-q");
-    for _ in 0..32 {
-        command.arg(&input);
-    }
-    let output = bounded(command, libc::RLIMIT_NOFILE, 8);
+    // Lazy inputs only need one descriptor. Leave room for the loader and
+    // first input, but no descriptor for the output stream.
+    command.arg("-q").arg(&input);
+    let output = bounded(command, libc::RLIMIT_NOFILE, 4);
     assert_eq!(
         output.status.code(),
         Some(2),

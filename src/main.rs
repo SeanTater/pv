@@ -2,15 +2,19 @@ mod cli;
 mod control;
 mod display;
 mod error;
+mod inputs;
+mod paths;
 mod process;
 mod signal;
 mod terminal;
+mod throttle;
 mod transfer;
 
 use cli::Config;
 use display::Display;
 use std::io::{self, IsTerminal, Seek, SeekFrom, Write};
-use transfer::{Input, Output, Throttle};
+use throttle::Throttle;
+use transfer::{Input, Output};
 
 fn main() {
     if let Err(error) = run() {
@@ -24,7 +28,8 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = Config::parse_normalized().map_err(|e| error::Failure::new(64, e))?;
+    let config = Config::parse_normalized().map_err(|e| error::Failure::new(64, e))?;
+    #[cfg(unix)]
     let _signals = signal::install()
         .map_err(|e| error::io_failure(1, "cannot install termination handlers", e))?;
     if let Some(pid) = config.remote.or(config.query) {
@@ -43,9 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if !config.watchfd.is_empty() {
-        return process::watch(config);
-    }
+
     if config.monitor.is_some() {
         let status = process::monitor(config)?;
         if status != 0 {
@@ -53,63 +56,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    transfer::validate_paths(&config)?;
+    if config.watchfd.is_empty() {
+        transfer_files(config)
+    } else {
+        process::watch(config)
+    }
+}
+
+fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    paths::validate(&config)?;
     if config.files.is_empty() {
         config.files.push("-".into());
     }
-    let mut inputs = Vec::new();
-    let mut input_failures = 0;
-    for path in &config.files {
-        match Input::open(path) {
-            Ok(input) => inputs.push(input),
-            Err(e) => {
-                let failure = error::io_failure(2, &format!("cannot open input '{path}'"), e);
-                let _ = error::report(&failure, &mut io::stderr().lock());
-                input_failures |= 2;
-            }
-        }
+    if config.total.is_none() {
+        config.total = inputs::estimate_total(&config);
     }
-    if inputs.is_empty() {
+    #[cfg(unix)]
+    signal::check()?;
+    let mut failed = false;
+    let mut inputs = inputs::open_in_order(&config.files, &mut failed).peekable();
+    // Don't truncate an existing destination when every input failed.
+    let empty_transfer = config.stop_at_size && config.total == Some(0);
+    if !empty_transfer && inputs.peek().is_none() {
         return Err(error::Failure::new(2, "no readable inputs").into());
     }
-    if config.total.is_none() && input_failures == 0 {
-        let mut total = Some(0u64);
-        for input in &mut inputs {
-            let size = input.estimate(config.line_mode, if config.null { 0 } else { b'\n' });
-            let size = match size {
-                Ok(size) => size,
-                Err(_) if config.skip_errors > 0 => None,
-                Err(e) => {
-                    return Err(error::io_failure(8, "read error while estimating size", e).into())
-                }
-            };
-            total = total.zip(size).and_then(|(a, b)| a.checked_add(b));
-        }
-        config.total = total;
-    }
+    #[cfg(unix)]
+    signal::check()?;
     let mut display = Display::new(config.clone());
     #[cfg(unix)]
     {
         display.control = control::Control::bind().ok();
     }
-    if let Some(pidfile) = &config.pidfile {
-        std::fs::write(pidfile, format!("{}\n", std::process::id()))
-            .map_err(|e| error::io_failure(2, &format!("cannot write PID file '{pidfile}'"), e))?;
+    if let Some(path) = &config.pidfile {
+        paths::write_pid(&config)
+            .map_err(|e| error::io_failure(2, &format!("cannot write PID file '{path}'"), e))?;
     }
     if let Some(path) = &config.store_and_forward {
         let mut spool = if path == "-" {
             tempfile::tempfile()
                 .map_err(|e| error::io_failure(2, "cannot create temporary staging file", e))?
         } else {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
-                .map_err(|e| {
-                    error::io_failure(2, &format!("cannot create staging file '{path}'"), e)
-                })?
+            paths::open_spool(&config, path).map_err(|e| {
+                error::io_failure(2, &format!("cannot create staging file '{path}'"), e)
+            })?
         };
         let mut staged_output = Output::File(
             spool
@@ -118,59 +107,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         // Use the same bounded, counted, paced engine in both phases. In
         // particular --stop-at-size must not consume excess data while staging.
-        copy(&mut inputs, &mut staged_output, &mut display)?;
+        copy(inputs, &mut staged_output, &mut display)?;
         spool
             .seek(SeekFrom::Start(0))
             .map_err(|e| error::io_failure(8, "cannot rewind staging file", e))?;
-        inputs = vec![Input::File(spool)];
         if config.total.is_none() {
             config.total = Some(display.units);
         }
         let control = display.control.take();
         display = Display::new(config.clone());
         display.control = control;
+        send(std::iter::once(Input::File(spool)), &mut display)?;
+    } else {
+        send(inputs, &mut display)?;
     }
-    let mut output =
-        Output::open(&config).map_err(|e| error::io_failure(2, "output open error", e))?;
-    copy(&mut inputs, &mut output, &mut display).map_err(|e| {
-        let code = error::status(&e);
-        error::io_failure(
-            code,
-            &format!("transfer failed after {} bytes", display.bytes),
-            e,
-        )
-    })?;
-    if input_failures != 0 {
-        return Err(
-            error::Failure::new(input_failures, "one or more inputs could not be opened").into(),
-        );
+    if failed {
+        return Err(error::Failure::new(2, "one or more inputs could not be opened").into());
     }
     Ok(())
 }
 
-fn copy(inputs: &mut [Input], output: &mut Output, display: &mut Display) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    let mut direct_guards = Vec::new();
+fn send(inputs: impl Iterator<Item = Input>, display: &mut Display) -> io::Result<()> {
+    let mut output =
+        Output::open(&display.config).map_err(|e| error::io_failure(2, "output open error", e))?;
+    output
+        .truncate_named(&display.config)
+        .map_err(|e| error::io_failure(2, "output truncate error", e))?;
+    copy(inputs, &mut output, display).map_err(|e| {
+        error::io_failure(
+            error::status(&e),
+            &format!("transfer failed after {} bytes", display.bytes),
+            e,
+        )
+    })
+}
+
+fn copy(
+    mut inputs: impl Iterator<Item = Input>,
+    output: &mut Output,
+    display: &mut Display,
+) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
     if display.config.direct_io {
-        #[cfg(target_os = "linux")]
-        {
-            for input in inputs.iter() {
-                if input.regular() {
-                    direct_guards.push(transfer::DirectGuard::enable(input.fd())?);
-                }
-            }
-            if output.regular() {
-                direct_guards.push(transfer::DirectGuard::enable(output.fd().unwrap())?);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "direct I/O is currently supported on Linux",
-            ));
-        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct I/O is currently supported on Linux",
+        ));
     }
+    #[cfg(target_os = "linux")]
+    let _output_guard = if display.config.direct_io && output.regular() {
+        Some(transfer::DirectGuard::enable(output.fd().unwrap())?)
+    } else {
+        None
+    };
+
     let mut throttle = Throttle::default();
     if error::debug_enabled() {
         eprintln!(
@@ -184,12 +174,23 @@ fn copy(inputs: &mut [Input], output: &mut Output, display: &mut Display) -> io:
             display.config.line_mode
         );
     }
-    for input in inputs.iter_mut() {
+    // Check before advancing the iterator. The next open may block on a FIFO.
+    while display.remaining() != Some(0) {
+        let Some(mut input) = inputs.next() else {
+            break;
+        };
+        paths::check_pair(&input, output)?;
         #[cfg(target_os = "linux")]
-        if transfer::kernel(input, output, display, &mut throttle)? {
+        let _input_guard = if display.config.direct_io && input.regular() {
+            Some(transfer::DirectGuard::enable(input.fd())?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if transfer::kernel(&mut input, output, display, &mut throttle)? {
             continue;
         }
-        transfer::buffered(input, output, display, &mut throttle)?;
+        transfer::buffered(&mut input, output, display, &mut throttle)?;
     }
     output
         .finish(display.config.sparse)

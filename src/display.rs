@@ -410,6 +410,31 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn remaining(&self) -> Option<u64> {
+        if !self.config.stop_at_size {
+            return None;
+        }
+        self.config
+            .total
+            .map(|total| total.saturating_sub(self.units))
+    }
+
+    pub fn check_cancelled(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        crate::signal::check()?;
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(config: Config) -> Self {
         let tokens = config
             .format
@@ -595,6 +620,7 @@ impl Display {
     }
 
     pub fn tick(&mut self, final_update: bool) -> io::Result<()> {
+        #[cfg(unix)]
         crate::signal::check()?;
         if self.last_control.elapsed() >= Duration::from_millis(50) {
             self.last_control = Instant::now();
@@ -640,20 +666,18 @@ impl Display {
         let mut stderr = io::stderr().lock();
         if self.config.numeric {
             writeln!(stderr, "{line}")?;
+        } else if self.config.cursor && io::stderr().is_terminal() {
+            if self.cursor.is_none() {
+                self.cursor = Some(crate::terminal::Cursor::new(self.config.height)?);
+            }
+            self.cursor
+                .as_ref()
+                .unwrap()
+                .draw(&mut stderr, &line, final_update)?;
         } else {
-            if self.config.cursor && io::stderr().is_terminal() {
-                if self.cursor.is_none() {
-                    self.cursor = Some(crate::terminal::Cursor::new(self.config.height)?);
-                }
-                self.cursor
-                    .as_ref()
-                    .unwrap()
-                    .draw(&mut stderr, &line, final_update)?;
-            } else {
-                write!(stderr, "\r{line}")?;
-                if final_update {
-                    writeln!(stderr)?;
-                }
+            write!(stderr, "\r{line}")?;
+            if final_update {
+                writeln!(stderr)?;
             }
         }
         if let Some(spec) = &self.config.extra_display {

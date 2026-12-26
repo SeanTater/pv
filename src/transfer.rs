@@ -3,11 +3,11 @@
 //! at the remaining data, so fallback continues from those offsets.
 use crate::cli::Config;
 use crate::display::Display;
-use std::fs::{File, OpenOptions};
+use crate::throttle::Throttle;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::time::{Duration, Instant};
 
 pub enum Input {
     File(File),
@@ -26,6 +26,10 @@ impl Input {
             {
                 return Ok(Self::Stdin(io::stdin()));
             }
+        }
+        #[cfg(unix)]
+        if let Some(file) = crate::signal::open_fifo(path, crate::signal::FifoAccess::Read)? {
+            return Ok(Self::File(file));
         }
         File::open(path).map(Self::File)
     }
@@ -54,6 +58,7 @@ impl Input {
         let buffer = buffer.slice();
         let result = (|| {
             loop {
+                #[cfg(unix)]
                 crate::signal::check()?;
                 let n = match f.read(buffer) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -135,11 +140,13 @@ pub enum Output {
 }
 
 impl Output {
+    /// Validate the destination without destroying an existing file. Call
+    /// truncate_named once the source is ready, before the first write.
     pub fn open(config: &Config) -> io::Result<Self> {
         if config.discard {
             #[cfg(unix)]
             {
-                return OpenOptions::new()
+                return std::fs::OpenOptions::new()
                     .write(true)
                     .open("/dev/null")
                     .map(Self::File);
@@ -150,11 +157,7 @@ impl Output {
             }
         }
         if let Some(path) = &config.output {
-            return OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
+            return crate::paths::open_output(config, path)
                 .map(Self::File)
                 .map_err(|e| {
                     crate::error::io_failure(
@@ -173,6 +176,17 @@ impl Output {
             Ok(Self::Stdout(io::stdout()))
         }
     }
+    pub fn truncate_named(&self, config: &Config) -> io::Result<()> {
+        if config.output.is_some() && !config.discard && self.regular() {
+            match self {
+                Self::File(file) => file.set_len(0)?,
+                #[cfg(not(unix))]
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn regular(&self) -> bool {
         match self {
             Self::File(f) => f.metadata().is_ok_and(|m| m.is_file()),
@@ -264,83 +278,15 @@ fn duplicate(fd: RawFd) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: F_DUPFD_CLOEXEC succeeded and returned a new owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-/// Before truncating any output, reject aliases (including hard links) of inputs.
-pub fn validate_paths(config: &Config) -> io::Result<()> {
-    let outputs = [
-        config.output.as_deref(),
-        config.store_and_forward.as_deref().filter(|p| *p != "-"),
-        config.pidfile.as_deref(),
-    ];
-    for (i, out) in outputs.iter().enumerate() {
-        let Some(out) = out else {
-            continue;
-        };
-        for input in &config.files {
-            if same_file(input, out)? {
-                return Err(io::Error::other(format!(
-                    "input and output refer to the same file: {out}"
-                )));
-            }
-        }
-        #[cfg(unix)]
-        {
-            let stdin = Input::open("-")?;
-            let Input::File(f) = stdin;
-            {
-                if let Ok(m) = std::fs::metadata(out) {
-                    use std::os::unix::fs::MetadataExt;
-                    let input = f.metadata()?;
-                    if input.is_file() && input.dev() == m.dev() && input.ino() == m.ino() {
-                        return Err(io::Error::other("output aliases standard input"));
-                    }
-                }
-            }
-        }
-        for other in outputs[..i].iter().flatten() {
-            if same_file(out, other)? {
-                return Err(io::Error::other(
-                    "output, spool and PID files must be distinct",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn same_file(a: &str, b: &str) -> io::Result<bool> {
-    if a == b {
-        return Ok(true);
-    }
-    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return Ok(false);
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(a.dev() == b.dev() && a.ino() == b.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        Ok(false)
-    }
 }
 
 /// Polling keeps elapsed time and rate output alive while either end stalls.
 #[cfg(unix)]
 pub fn wait_ready(fd: RawFd, events: i16, display: &mut Display) -> io::Result<()> {
     loop {
-        crate::signal::check()?;
-        if display
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Ok(());
-        }
+        display.check_cancelled()?;
         let mut poll = libc::pollfd {
             fd,
             events,
@@ -349,60 +295,26 @@ pub fn wait_ready(fd: RawFd, events: i16, display: &mut Display) -> io::Result<(
         let millis = (display.config.interval * 1000.0).clamp(1.0, 100.0) as i32;
         // SAFETY: poll points to exactly one initialized pollfd for this call.
         let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result < 0 {
+            // Rendering can change errno, so capture it immediately.
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
         display.tick(false)?;
+        display.check_cancelled()?;
         if result > 0 {
             return Ok(());
-        }
-        if result < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-            return Err(io::Error::last_os_error());
         }
     }
 }
 
-pub struct Throttle {
-    start: Instant,
-    units: u64,
-    first: bool,
-}
-impl Default for Throttle {
-    fn default() -> Self {
-        Self {
-            start: Instant::now(),
-            units: 0,
-            first: true,
-        }
-    }
-}
-impl Throttle {
-    pub fn before(&mut self, amount: u64, display: &mut Display) -> io::Result<()> {
-        if self.first {
-            self.start = Instant::now();
-            self.first = false;
-        }
-        self.units = self
-            .units
-            .checked_add(amount)
-            .ok_or_else(|| io::Error::other("transfer counter overflow"))?;
-        if display.config.limit == 0 {
-            return Ok(());
-        }
-        let initial_rate = display.config.limit;
-        while display.config.limit > 0 {
-            // A remote update can release a throttled transfer immediately.
-            if display.config.limit != initial_rate {
-                self.start = Instant::now();
-                self.units = amount;
-                break;
-            }
-            let remaining = self.units as f64 / display.config.limit as f64
-                - self.start.elapsed().as_secs_f64();
-            if remaining <= 0.0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs_f64(remaining.clamp(0.0, 0.05)));
-            display.tick(false)?;
-        }
-        Ok(())
+#[cfg(target_os = "linux")]
+fn try_set_pipe_size(fd: RawFd, size: i32) {
+    // SAFETY: F_SETPIPE_SZ takes an integer size. Non-pipes return an error.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
     }
 }
 
@@ -417,9 +329,7 @@ pub fn buffered(
     if let (Some(size), Some(fd)) = (display.config.pipe_buffer, output.fd()) {
         // -J is independent of the transfer backend. A denied or unsupported
         // capacity change is intentionally ignored, matching upstream.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
-        }
+        try_set_pipe_size(fd, size);
     }
     let mut storage = AlignedBuffer::new(display.config.buffer)?;
     let buffer_size = if display.config.direct_io {
@@ -434,15 +344,7 @@ pub fn buffered(
     let mut reported_error = false;
     let mut consecutive_errors = 0u64;
     loop {
-        crate::signal::check()?;
-        let remaining = if display.config.stop_at_size {
-            display
-                .config
-                .total
-                .map(|n| n.saturating_sub(display.units))
-        } else {
-            None
-        };
+        let remaining = display.remaining();
         if remaining == Some(0) {
             break;
         }
@@ -464,13 +366,7 @@ pub fn buffered(
         if !input_regular {
             wait_ready(input.fd(), libc::POLLIN, display)?;
         }
-        if display
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            break;
-        }
+        display.check_cancelled()?;
         #[cfg(target_os = "linux")]
         let read = if display.config.direct_io && input_regular {
             direct_tail(input.fd(), buffer.as_ptr(), max_read, || {
@@ -514,6 +410,7 @@ pub fn buffered(
                 // Recovery may skip a block larger than the transfer buffer.
                 let mut left = n;
                 while left > 0 {
+                    display.check_cancelled()?;
                     let chunk = left.min(buffer.len());
                     buffer[..chunk].fill(0);
                     let units = if display.config.line_mode {
@@ -640,21 +537,24 @@ pub fn kernel(
         return Ok(false);
     };
     let in_fd = input.fd();
-    let in_regular = input.regular();
-    let out_regular = output.regular();
-    let in_pipe = match input {
-        Input::File(f) => f.metadata()?.file_type().is_fifo(),
-    };
-    let out_pipe = match output {
-        Output::File(f) => f.metadata()?.file_type().is_fifo(),
-    };
+    let Input::File(source) = input;
+    let Output::File(destination) = output;
+    let source_type = source.metadata()?.file_type();
+    let destination_type = destination.metadata()?.file_type();
+    let in_pipe = source_type.is_fifo();
+    let out_pipe = destination_type.is_fifo();
+    let file_copy = source_type.is_file() && destination_type.is_file();
+    // sendfile avoids two splice calls per pipeful for character devices
+    // such as /dev/null. Other splice pairs require at least one pipe.
+    let sendfile = source_type.is_file() && destination_type.is_char_device();
     let mut intermediate = None;
-    if !(in_regular && out_regular) && !in_pipe && !out_pipe {
+    if !(sendfile || file_copy || in_pipe || out_pipe) {
         let mut fds = [0; 2];
         // SAFETY: pipe2 initializes both descriptor slots on success.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
             return Ok(false);
         }
+        // SAFETY: Successful pipe2 returned two fresh descriptors, each adopted once.
         intermediate = Some(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) });
     }
     if let Some(size) = display.config.pipe_buffer {
@@ -666,25 +566,15 @@ pub fn kernel(
         .into_iter()
         .flatten()
         {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
-            }
+            try_set_pipe_size(fd, size);
         }
     }
     loop {
-        crate::signal::check()?;
+        display.check_cancelled()?;
         if display.config.no_splice {
             return Ok(false);
         }
-        let remaining = if display.config.stop_at_size {
-            display
-                .config
-                .total
-                .map(|n| n.saturating_sub(display.units))
-                .unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
+        let remaining = display.remaining().unwrap_or(u64::MAX);
         if remaining == 0 {
             return Ok(true);
         }
@@ -694,7 +584,12 @@ pub fn kernel(
         }
         // Try the nonblocking splice first. Poll only on backpressure rather
         // than adding two poll syscalls to every successful pipe transfer.
-        let result = if in_regular && out_regular {
+        let result = if sendfile {
+            display.method = "sendfile";
+            // SAFETY: both descriptors are live. A null offset advances the
+            // input position, so fallback resumes at the first unwritten byte.
+            unsafe { libc::sendfile(out_fd, in_fd, std::ptr::null_mut(), amount) }
+        } else if file_copy {
             display.method = "copy_file_range";
             // SAFETY: live descriptors and null offset pointers use their current offsets.
             unsafe {
@@ -713,6 +608,7 @@ pub fn kernel(
                 .as_ref()
                 .map(|(_, w)| w.as_raw_fd())
                 .unwrap_or(out_fd);
+            // SAFETY: Both descriptors are live. Null offsets use their current positions.
             unsafe {
                 libc::splice(
                     in_fd,
@@ -733,7 +629,7 @@ pub fn kernel(
                 if in_pipe {
                     wait_ready(in_fd, libc::POLLIN, display)?;
                 }
-                if out_pipe {
+                if out_pipe || sendfile {
                     wait_ready(out_fd, libc::POLLOUT, display)?;
                 }
                 continue;
@@ -762,7 +658,8 @@ pub fn kernel(
             throttle.before(n as u64, display)?;
             let mut left = n;
             while left > 0 {
-                crate::signal::check()?;
+                display.check_cancelled()?;
+                // SAFETY: The staging pipe and destination remain open. Neither offset is a pointer to user data.
                 let written = unsafe {
                     libc::splice(
                         read.as_raw_fd(),
@@ -860,6 +757,18 @@ impl Drop for AlignedBuffer {
 }
 
 #[cfg(target_os = "linux")]
+fn status_flags(fd: RawFd) -> i32 {
+    // SAFETY: F_GETFL takes no third argument. Invalid descriptors return -1.
+    unsafe { libc::fcntl(fd, libc::F_GETFL) }
+}
+
+#[cfg(target_os = "linux")]
+fn set_status_flags(fd: RawFd, flags: i32) -> i32 {
+    // SAFETY: F_SETFL takes an integer bitmask and retains no references.
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }
+}
+
+#[cfg(target_os = "linux")]
 pub struct DirectGuard {
     fd: RawFd,
     flags: i32,
@@ -867,9 +776,8 @@ pub struct DirectGuard {
 #[cfg(target_os = "linux")]
 impl DirectGuard {
     pub fn enable(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: fcntl reads/sets status flags on a live descriptor.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } < 0 {
+        let flags = status_flags(fd);
+        if flags < 0 || set_status_flags(fd, flags | libc::O_DIRECT) < 0 {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 format!("cannot enable direct I/O: {}", io::Error::last_os_error()),
@@ -881,9 +789,7 @@ impl DirectGuard {
 #[cfg(target_os = "linux")]
 impl Drop for DirectGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::fcntl(self.fd, libc::F_SETFL, self.flags);
-        }
+        set_status_flags(self.fd, self.flags);
     }
 }
 
@@ -896,19 +802,20 @@ fn direct_tail<T>(
 ) -> io::Result<T> {
     // Filesystems usually require sector-aligned lengths and offsets; 4096 is
     // conservative across supported block sizes. pv must preserve a short tail.
+    // SAFETY: SEEK_CUR with zero offset queries the position without taking ownership.
     let position = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
     if pointer as usize % 4096 == 0 && length % 4096 == 0 && position >= 0 && position % 4096 == 0 {
         return operation();
     }
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = status_flags(fd);
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) } < 0 {
+    if set_status_flags(fd, flags & !libc::O_DIRECT) < 0 {
         return Err(io::Error::last_os_error());
     }
     let result = operation();
-    let restored = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    let restored = set_status_flags(fd, flags);
     if restored < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -917,6 +824,7 @@ fn direct_tail<T>(
 
 fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
+        #[cfg(unix)]
         crate::signal::check()?;
         match reader.read(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -927,6 +835,7 @@ fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 
 fn write_retry(writer: &mut impl Write, buffer: &[u8]) -> io::Result<usize> {
     loop {
+        #[cfg(unix)]
         crate::signal::check()?;
         match writer.write(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1071,22 +980,19 @@ mod recovery_contracts {
     fn direct_tail_restores_descriptor_flags_even_when_the_operation_fails() {
         let file = tempfile::tempfile().unwrap();
         let fd = file.as_raw_fd();
-        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let before = status_flags(fd);
         {
             let _guard = DirectGuard::enable(fd).unwrap();
-            let direct = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let direct = status_flags(fd);
             let error = direct_tail(fd, std::ptr::null(), 1, || -> io::Result<()> {
-                assert_eq!(
-                    unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_DIRECT,
-                    0
-                );
+                assert_eq!(status_flags(fd) & libc::O_DIRECT, 0);
                 Err(io::Error::other("injected tail I/O failure"))
             })
             .unwrap_err();
             assert!(error.to_string().contains("injected"));
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, direct);
+            assert_eq!(status_flags(fd), direct);
         }
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, before);
+        assert_eq!(status_flags(fd), before);
         assert!(DirectGuard::enable(-1).is_err());
         assert!(direct_tail(-1, std::ptr::null(), 1, || Ok(())).is_err());
     }
