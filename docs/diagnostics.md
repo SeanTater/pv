@@ -57,8 +57,8 @@ destination is not a complete copy. Named staging files and requested PID files
 are retained, just as after ordinary exit.
 
 Monitored commands run in their own process group. Cancellation forwards the
-signal to that group and reaps the command; after a one-second grace period,
-remaining group members are killed. Descendants that deliberately leave the group
+signal to that group. After 200 ms, pv sends SIGKILL to the group and reaps
+the command. Descendants that deliberately leave the group
 are outside that scope. A parent's ignored signal disposition is respected.
 
 A repeated handled signal forces immediate exit. SIGKILL cannot be caught, and
