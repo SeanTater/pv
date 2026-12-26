@@ -292,3 +292,69 @@ fn monitor_exits_while_upstream_is_still_open() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+fn signal_monitor(script: &str, signal: i32) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let mut monitor = Process::new(assert_cmd::cargo::cargo_bin("pv"))
+        .current_dir(dir.path())
+        .args(["-q", "-M", "both", "--", "sh", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut sent = false;
+    while Instant::now() < deadline {
+        if !sent && dir.path().join("ready").exists() {
+            // SAFETY: the monitor is our own unreaped child.
+            assert_eq!(unsafe { libc::kill(monitor.id() as i32, signal) }, 0);
+            sent = true;
+        }
+        if let Some(status) = monitor.try_wait().unwrap() {
+            assert!(sent, "command exited before signalling readiness");
+            assert_eq!(status.code(), Some(128 + signal));
+            return dir;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    panic!("monitor did not handle signal {signal}");
+}
+
+#[test]
+fn monitor_forwards_termination_signals() {
+    for (signal, name) in [
+        (libc::SIGINT, "INT"),
+        (libc::SIGTERM, "TERM"),
+        (libc::SIGHUP, "HUP"),
+    ] {
+        let script = format!("trap 'touch seen; exit' {name}; touch ready; sleep 5");
+        let dir = signal_monitor(&script, signal);
+        assert!(dir.path().join("seen").exists(), "missing {name} trap");
+    }
+}
+
+#[test]
+fn monitor_stops_descendants_holding_stdout_after_leader_exit() {
+    // The shell exits immediately. Its background command ignores TERM and
+    // keeps the output pipe open, forcing escalation to the whole group.
+    let dir = signal_monitor(
+        r#"(trap '' TERM; touch ready; exec sleep 5) & echo $! > pid; exit 0"#,
+        libc::SIGTERM,
+    );
+    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // A grandchild may remain a zombie until its new parent reaps it.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.contains(") Z "))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "descendant {pid} survived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

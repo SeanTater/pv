@@ -5,6 +5,8 @@ mod error;
 mod inputs;
 mod paths;
 mod process;
+#[cfg(unix)]
+mod signals;
 mod terminal;
 mod throttle;
 mod transfer;
@@ -38,9 +40,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if !config.watchfd.is_empty() {
-        return process::watch(config);
-    }
+
     if config.monitor.is_some() {
         let status = process::monitor(config)?;
         if status != 0 {
@@ -48,7 +48,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    transfer_files(config)
+    #[cfg(unix)]
+    signals::install()?;
+    let result = if config.watchfd.is_empty() {
+        transfer_files(config)
+    } else {
+        process::watch(config)
+    };
+    #[cfg(unix)]
+    if let Some(signal) = signals::received() {
+        let name = match signal {
+            libc::SIGINT => "Interrupt",
+            libc::SIGHUP => "Hangup",
+            _ => "Terminated",
+        };
+        return Err(error::Failure::new(32, format!("interrupted by a signal: {name}")).into());
+    }
+    result
 }
 
 fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -59,6 +75,8 @@ fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> 
     if config.total.is_none() {
         config.total = inputs::estimate_total(&config);
     }
+    #[cfg(unix)]
+    signals::check()?;
     let mut failed = false;
     let mut inputs = inputs::open_in_order(&config.files, &mut failed).peekable();
     // Don't truncate an existing destination when every input failed.
@@ -66,6 +84,8 @@ fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> 
     if !empty_transfer && inputs.peek().is_none() {
         return Err(error::Failure::new(2, "no readable inputs").into());
     }
+    #[cfg(unix)]
+    signals::check()?;
     let mut display = Display::new(config.clone());
     #[cfg(unix)]
     {

@@ -27,6 +27,10 @@ impl Input {
                 return Ok(Self::Stdin(io::stdin()));
             }
         }
+        #[cfg(unix)]
+        if let Some(file) = crate::signals::open_fifo(path, libc::O_RDONLY)? {
+            return Ok(Self::File(file));
+        }
         File::open(path).map(Self::File)
     }
     pub fn regular(&self) -> bool {
@@ -53,6 +57,8 @@ impl Input {
         let mut buffer = vec![0; 128 * 1024];
         let result = (|| {
             loop {
+                #[cfg(unix)]
+                crate::signals::check()?;
                 let n = match f.read(&mut buffer) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     other => other?,
@@ -395,6 +401,7 @@ pub fn buffered(
                 // Recovery may skip a block larger than the transfer buffer.
                 let mut left = n;
                 while left > 0 {
+                    display.check_cancelled()?;
                     let chunk = left.min(buffer.len());
                     buffer[..chunk].fill(0);
                     let units = if display.config.line_mode {
@@ -520,16 +527,18 @@ pub fn kernel(
         return Ok(false);
     };
     let in_fd = input.fd();
-    let in_regular = input.regular();
-    let out_regular = output.regular();
-    let in_pipe = match input {
-        Input::File(f) => f.metadata()?.file_type().is_fifo(),
-    };
-    let out_pipe = match output {
-        Output::File(f) => f.metadata()?.file_type().is_fifo(),
-    };
+    let Input::File(source) = input;
+    let Output::File(destination) = output;
+    let source_type = source.metadata()?.file_type();
+    let destination_type = destination.metadata()?.file_type();
+    let in_pipe = source_type.is_fifo();
+    let out_pipe = destination_type.is_fifo();
+    let file_copy = source_type.is_file() && destination_type.is_file();
+    // sendfile avoids two splice calls per pipeful for character devices
+    // such as /dev/null. Other splice pairs require at least one pipe.
+    let sendfile = source_type.is_file() && destination_type.is_char_device();
     let mut intermediate = None;
-    if !(in_regular && out_regular) && !in_pipe && !out_pipe {
+    if !(sendfile || file_copy || in_pipe || out_pipe) {
         let mut fds = [0; 2];
         // SAFETY: pipe2 initializes both descriptor slots on success.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
@@ -552,6 +561,7 @@ pub fn kernel(
         }
     }
     loop {
+        display.check_cancelled()?;
         if display.config.no_splice {
             return Ok(false);
         }
@@ -565,7 +575,12 @@ pub fn kernel(
         }
         // Try the nonblocking splice first. Poll only on backpressure rather
         // than adding two poll syscalls to every successful pipe transfer.
-        let result = if in_regular && out_regular {
+        let result = if sendfile {
+            display.method = "sendfile";
+            // SAFETY: both descriptors are live. A null offset advances the
+            // input position, so fallback resumes at the first unwritten byte.
+            unsafe { libc::sendfile(out_fd, in_fd, std::ptr::null_mut(), amount) }
+        } else if file_copy {
             display.method = "copy_file_range";
             // SAFETY: live descriptors and null offset pointers use their current offsets.
             unsafe {
@@ -604,7 +619,7 @@ pub fn kernel(
                 if in_pipe {
                     wait_ready(in_fd, libc::POLLIN, display)?;
                 }
-                if out_pipe {
+                if out_pipe || sendfile {
                     wait_ready(out_fd, libc::POLLOUT, display)?;
                 }
                 continue;
@@ -633,6 +648,7 @@ pub fn kernel(
             throttle.before(n as u64, display)?;
             let mut left = n;
             while left > 0 {
+                display.check_cancelled()?;
                 let written = unsafe {
                     libc::splice(
                         read.as_raw_fd(),
@@ -773,6 +789,8 @@ fn direct_tail<T>(
 
 fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
+        #[cfg(unix)]
+        crate::signals::check()?;
         match reader.read(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             result => return result,
@@ -782,6 +800,8 @@ fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 
 fn write_retry(writer: &mut impl Write, buffer: &[u8]) -> io::Result<usize> {
     loop {
+        #[cfg(unix)]
+        crate::signals::check()?;
         match writer.write(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Ok(0) if !buffer.is_empty() => {

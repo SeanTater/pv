@@ -1,5 +1,5 @@
 //! Redirect descriptors directly so the shell cannot truncate the fixture.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::fs::{self, File, OpenOptions};
 use std::process::{Command, Stdio};
@@ -30,6 +30,7 @@ fn stdout_append_to_an_input_is_rejected_before_any_copy() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn monitor_checks_stdin_before_truncating_output_or_starting_the_child() {
     let dir = tempdir().unwrap();
@@ -76,6 +77,7 @@ fn newly_created_files_must_also_be_distinct() {
     assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"");
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_launch_preserves_an_existing_destination() {
     let dir = tempdir().unwrap();
@@ -88,4 +90,24 @@ fn failed_launch_preserves_an_existing_destination() {
         .unwrap();
     assert!(!result.status.success());
     assert_eq!(fs::read(output).unwrap(), b"keep");
+}
+
+#[test]
+fn stdin_hard_link_cannot_be_truncated_by_any_destination() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input");
+    let alias = dir.path().join("alias");
+    fs::write(&input, b"keep").unwrap();
+    fs::hard_link(&input, &alias).unwrap();
+
+    for flag in ["-o", "-P", "-U"] {
+        let result = pv()
+            .arg(flag)
+            .arg(&alias)
+            .stdin(File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "accepted {flag} alias");
+        assert_eq!(fs::read(&input).unwrap(), b"keep");
+    }
 }

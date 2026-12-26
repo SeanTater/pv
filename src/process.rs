@@ -10,7 +10,7 @@ use std::{
     fs::File,
     io,
     os::fd::OwnedFd,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
@@ -22,7 +22,7 @@ use std::{
 
 #[cfg(unix)]
 pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     let Some(command) = config.files.first() else {
         return Err("--monitor requires -- COMMAND [ARGS]".into());
@@ -31,7 +31,15 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
     let sink =
         Output::open(&config).map_err(|e| crate::error::io_failure(2, "output open error", e))?;
     crate::paths::check_pair(&source, &sink)?;
+    crate::signals::install()?;
+    // A parent can pass SIGCHLD=SIG_IGN through exec. Disable automatic
+    // reaping so the child PID remains reserved until our explicit wait.
+    // SAFETY: no child or monitor threads have been started yet.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error().into());
+    }
     let mut child = Command::new(command)
+        .process_group(0)
         .args(&config.files[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -47,32 +55,28 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
     input.cancel = Some(cancel_input.clone());
     output.cancel = Some(cancel_output.clone());
 
-    let status = thread::scope(|scope| {
+    let result = thread::scope(|scope| {
         let (tx, errors) = mpsc::channel();
-        let status = run_workers(
+        let result = start_workers(
             scope,
-            &mut child,
             tx,
-            &errors,
             move || feed_child(source, input_pipe, input),
             move || drain_child(output_pipe, sink, output),
-        );
-
-        // A normal exit stops stdin, but stdout may still contain the last
-        // bytes of the command's output. Only cancel both on failure.
-        cancel_input.store(true, Ordering::Relaxed);
-        if status.is_err() {
+        )
+        .and_then(|()| supervise(&child, errors, &cancel_input));
+        if result.is_err() {
+            cancel_input.store(true, Ordering::Relaxed);
             cancel_output.store(true, Ordering::Relaxed);
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_group(&child);
         }
-        let status = status?;
-        // A write can fail even after the command has exited.
-        match errors.recv() {
-            Ok(error) => Err(error),
-            Err(_) => Ok(status),
-        }
-    })?;
+        // Reap the direct child even if a worker failed to start.
+        let status = child.wait();
+        result.and(status)
+    });
+    if let Some(signal) = crate::signals::received() {
+        return Ok(128 + signal);
+    }
+    let status = result?;
     Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(1)))
 }
 
@@ -89,14 +93,12 @@ fn monitor_display(config: &Config, name: &str, silent: bool) -> Display {
 }
 
 #[cfg(unix)]
-fn run_workers<'scope>(
+fn start_workers<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
-    child: &mut Child,
     tx: mpsc::Sender<io::Error>,
-    errors: &mpsc::Receiver<io::Error>,
     feed: impl FnOnce() -> io::Result<()> + Send + 'scope,
     drain: impl FnOnce() -> io::Result<()> + Send + 'scope,
-) -> io::Result<ExitStatus> {
+) -> io::Result<()> {
     let input_errors = tx.clone();
     thread::Builder::new()
         .name("pv-input".into())
@@ -113,17 +115,70 @@ fn run_workers<'scope>(
             }
         })?;
 
-    // Neither a blocked stdin nor an idle child should hide a pump failure.
-    // Once both senders are gone we can wait for the child without polling.
+    Ok(())
+}
+
+#[cfg(unix)]
+fn supervise(
+    child: &Child,
+    errors: mpsc::Receiver<io::Error>,
+    cancel_input: &AtomicBool,
+) -> io::Result<()> {
+    const POLL: Duration = Duration::from_millis(25);
+    let mut drained = false;
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        crate::signals::check()?;
+        if exited(child)? {
+            // Stop reading upstream but preserve the last bytes of stdout.
+            cancel_input.store(true, Ordering::Relaxed);
+            if drained {
+                return Ok(());
+            }
         }
-        match errors.recv_timeout(Duration::from_millis(50)) {
-            Ok(error) => return Err(error),
-            Err(RecvTimeoutError::Disconnected) => return child.wait(),
-            Err(RecvTimeoutError::Timeout) => continue,
+        if drained {
+            // Commands can close both pipes and keep running.
+            thread::sleep(POLL);
+        } else {
+            match errors.recv_timeout(POLL) {
+                Ok(error) => return Err(error),
+                Err(RecvTimeoutError::Disconnected) => drained = true,
+                Err(RecvTimeoutError::Timeout) => (),
+            }
         }
+    }
+}
+
+/// Observe exit without reaping. The child's PID must stay reserved as a
+/// process group ID while descendants can still hold the output pipe open.
+#[cfg(unix)]
+fn exited(child: &Child) -> io::Result<bool> {
+    // SAFETY: waitid fills the siginfo buffer. With WNOHANG its PID remains
+    // zero if there is no status to report.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, flags) == 0 {
+            return Ok(info.si_pid() != 0);
+        }
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::Interrupted {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+/// Forward the original signal to the entire command group. Processes that
+/// explicitly leave this group (e.g. via setsid) are outside our control.
+#[cfg(unix)]
+fn terminate_group(child: &Child) {
+    let group = -(child.id() as libc::pid_t);
+    let signal = crate::signals::received().unwrap_or(libc::SIGTERM);
+    // SAFETY: process_group(0) isolated the child from pv's own group.
+    // We don't reap the leader until both signals have been sent.
+    if unsafe { libc::kill(group, signal) } == 0 {
+        thread::sleep(Duration::from_millis(200));
+        unsafe { libc::kill(group, libc::SIGKILL) };
     }
 }
 

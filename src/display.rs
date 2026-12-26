@@ -420,6 +420,8 @@ impl Display {
     }
 
     pub fn check_cancelled(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        crate::signals::check()?;
         if self
             .cancel
             .as_ref()
@@ -618,6 +620,8 @@ impl Display {
     }
 
     pub fn tick(&mut self, final_update: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        crate::signals::check()?;
         if self.last_control.elapsed() >= Duration::from_millis(50) {
             self.last_control = Instant::now();
             if let Some(control) = &self.control {

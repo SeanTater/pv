@@ -132,7 +132,7 @@ fn byte_and_line_stop_leave_unconsumed_input_for_next_reader() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn hardlink_output_alias_is_not_truncated() {
     let dir = TempDir::new().unwrap();
@@ -243,4 +243,20 @@ fn formatted_last_written_alone_selects_buffered_copy() {
         .assert()
         .success()
         .stderr("two\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn character_device_copy_honors_stop_and_reports_output_errors() {
+    let input = NamedTempFile::new().unwrap();
+    input.as_file().set_len(2_000_000).unwrap();
+    pv().args(["-nb", "-S", "-s", "1100003", "-o", "/dev/null"])
+        .arg(input.path())
+        .assert()
+        .success()
+        .stderr("1100003\n");
+    pv().args(["-q", "-o", "/dev/full"])
+        .arg(input.path())
+        .assert()
+        .code(16);
 }

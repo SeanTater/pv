@@ -6,7 +6,7 @@
 
 use crate::cli::Config;
 use crate::transfer::{Input, Output};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,15 +25,12 @@ impl Destination {
         }
     }
 
-    fn metadata(self, config: &Config) -> io::Result<Option<Metadata>> {
+    fn identity(self, config: &Config) -> io::Result<Option<FileId>> {
         if let Some(path) = self.path(config) {
-            return metadata_if_present(path);
+            return path_id(path);
         }
-        #[cfg(unix)]
         if self == Self::Output && !config.discard {
-            use std::os::fd::AsFd;
-            let fd = io::stdout().as_fd().try_clone_to_owned()?;
-            return File::from(fd).metadata().map(Some);
+            return stream_id(&io::stdout());
         }
         Ok(None)
     }
@@ -41,56 +38,110 @@ impl Destination {
 
 const DESTINATIONS: [Destination; 3] = [Destination::Output, Destination::Spool, Destination::Pid];
 
-fn metadata_if_present(path: &str) -> io::Result<Option<Metadata>> {
-    match fs::metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+/// Only regular files participate. A terminal or pipe can legitimately be
+/// shared by multiple streams.
+#[derive(Clone, Copy, PartialEq)]
+struct FileId {
+    volume: u64,
+    index: u64,
 }
 
 #[cfg(unix)]
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
+fn unix_id(meta: std::fs::Metadata) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
+    meta.is_file().then(|| FileId {
+        volume: meta.dev(),
+        index: meta.ino(),
+    })
+}
+
+#[cfg(unix)]
+fn file_id(file: &File) -> io::Result<Option<FileId>> {
+    file.metadata().map(unix_id)
 }
 
 #[cfg(not(unix))]
-fn same_file(_: &Metadata, _: &Metadata) -> bool {
-    false
+use file_id as stream_id;
+
+#[cfg(unix)]
+fn stream_id(file: &impl std::os::fd::AsFd) -> io::Result<Option<FileId>> {
+    let fd = file.as_fd().try_clone_to_owned()?;
+    File::from(fd).metadata().map(unix_id)
 }
 
-fn reject_alias(input: &Metadata, output: &Metadata) -> io::Result<()> {
-    if same_file(input, output) {
+#[cfg(windows)]
+fn file_id(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<Option<FileId>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK,
+    };
+
+    let handle = file.as_raw_handle();
+    // SAFETY: The caller keeps the handle alive for both queries. The output
+    // structure is writable, and its fields are read only on success.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        if GetFileType(handle) != FILE_TYPE_DISK {
+            return Ok(None);
+        }
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(Some(FileId {
+        volume: info.dwVolumeSerialNumber.into(),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &impl Sized) -> io::Result<Option<FileId>> {
+    Ok(None)
+}
+
+fn path_id(path: &str) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    let result = std::fs::metadata(path).map(unix_id);
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Ask only for metadata access, even for a write-only destination.
+        OpenOptions::new()
+            .access_mode(0)
+            .open(path)
+            .and_then(|file| file_id(&file))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let result = std::fs::metadata(path).map(|_| None);
+
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other,
+    }
+}
+
+fn reject_alias(input: Option<FileId>, output: FileId) -> io::Result<()> {
+    if input == Some(output) {
         return Err(io::Error::other("input and output refer to the same file"));
     }
     Ok(())
 }
 
-fn check_destination(config: &Config, destination: Destination, meta: &Metadata) -> io::Result<()> {
-    if !meta.is_file() {
-        return Ok(());
-    }
+fn check_destination(config: &Config, destination: Destination, id: FileId) -> io::Result<()> {
     // In monitor mode the positional arguments are a command, not input paths.
-    #[cfg(unix)]
     if config.monitor.is_some()
         || config.files.is_empty()
         || config.files.iter().any(|p| p == "-" || p == "/dev/stdin")
     {
-        let Input::File(stdin) = Input::open("-")?;
-        reject_alias(&stdin.metadata()?, meta)?;
+        reject_alias(stream_id(&io::stdin())?, id)?;
     }
     if config.monitor.is_none() {
         for path in &config.files {
             if path != "-" && path != "/dev/stdin" {
-                if let Some(input) = metadata_if_present(path)? {
-                    reject_alias(&input, meta)?;
-                }
+                reject_alias(path_id(path)?, id)?;
             }
         }
         for other in DESTINATIONS {
-            if other != destination && other.metadata(config)?.is_some_and(|m| same_file(&m, meta))
-            {
+            if other != destination && other.identity(config)? == Some(id) {
                 return Err(io::Error::other(
                     "output, spool and PID files must be distinct",
                 ));
@@ -119,38 +170,50 @@ pub fn validate(config: &Config) -> io::Result<()> {
                 return Err(io::Error::other("input and output refer to the same file"));
             }
         }
-        if let Some(meta) = destination.metadata(config)? {
-            check_destination(config, *destination, &meta)?;
+        if let Some(id) = destination.identity(config)? {
+            check_destination(config, *destination, id)?;
         }
     }
     Ok(())
 }
 
 pub fn check_pair(input: &Input, output: &Output) -> io::Result<()> {
-    match (input, output) {
-        (Input::File(input), Output::File(output)) => {
-            let meta = output.metadata()?;
-            if meta.is_file() {
-                reject_alias(&input.metadata()?, &meta)?;
-            }
-        }
+    let output = match output {
+        Output::File(file) => file_id(file)?,
         #[cfg(not(unix))]
-        _ => {}
+        Output::Stdout(stdout) => file_id(stdout)?,
+        #[cfg(not(unix))]
+        Output::Discard => None,
+    };
+    if let Some(id) = output {
+        let input = match input {
+            Input::File(file) => file_id(file)?,
+            #[cfg(not(unix))]
+            Input::Stdin(stdin) => file_id(stdin)?,
+        };
+        reject_alias(input, id)?;
     }
     Ok(())
 }
 
 fn open_checked(config: &Config, destination: Destination, path: &str) -> io::Result<File> {
+    #[cfg(unix)]
+    if destination != Destination::Spool {
+        if let Some(file) = crate::signals::open_fifo(path, libc::O_WRONLY)? {
+            return Ok(file);
+        }
+    }
     let file = OpenOptions::new()
         .read(destination == Destination::Spool)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    let meta = file.metadata()?;
-    check_destination(config, destination, &meta)?;
+    if let Some(id) = file_id(&file)? {
+        check_destination(config, destination, id)?;
+    }
     // The main output is committed separately, after the command starts.
-    if destination != Destination::Output && meta.is_file() {
+    if destination != Destination::Output && file.metadata()?.is_file() {
         file.set_len(0)?;
     }
     Ok(file)
