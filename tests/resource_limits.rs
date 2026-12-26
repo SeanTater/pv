@@ -11,6 +11,7 @@ type Resource = libc::__rlimit_resource_t;
 type Resource = libc::c_int;
 
 fn bounded(mut command: Command, resource: Resource, limit: u64) -> Output {
+    // SAFETY: The Linux child sets its own limits from a stack value without allocating or locking.
     unsafe {
         command.pre_exec(move || {
             let value = libc::rlimit {

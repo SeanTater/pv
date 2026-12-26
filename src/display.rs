@@ -666,20 +666,18 @@ impl Display {
         let mut stderr = io::stderr().lock();
         if self.config.numeric {
             writeln!(stderr, "{line}")?;
+        } else if self.config.cursor && io::stderr().is_terminal() {
+            if self.cursor.is_none() {
+                self.cursor = Some(crate::terminal::Cursor::new(self.config.height)?);
+            }
+            self.cursor
+                .as_ref()
+                .unwrap()
+                .draw(&mut stderr, &line, final_update)?;
         } else {
-            if self.config.cursor && io::stderr().is_terminal() {
-                if self.cursor.is_none() {
-                    self.cursor = Some(crate::terminal::Cursor::new(self.config.height)?);
-                }
-                self.cursor
-                    .as_ref()
-                    .unwrap()
-                    .draw(&mut stderr, &line, final_update)?;
-            } else {
-                write!(stderr, "\r{line}")?;
-                if final_update {
-                    writeln!(stderr)?;
-                }
+            write!(stderr, "\r{line}")?;
+            if final_update {
+                writeln!(stderr)?;
             }
         }
         if let Some(spec) = &self.config.extra_display {

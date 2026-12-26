@@ -29,6 +29,7 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse_normalized().map_err(|e| error::Failure::new(64, e))?;
+    #[cfg(unix)]
     let _signals = signal::install()
         .map_err(|e| error::io_failure(1, "cannot install termination handlers", e))?;
     if let Some(pid) = config.remote.or(config.query) {

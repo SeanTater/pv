@@ -204,6 +204,7 @@ fn pipe_capacity_option_also_applies_to_buffered_copy() {
     let started = Instant::now();
     let mut capacity = 0;
     while started.elapsed() < Duration::from_millis(300) {
+        // SAFETY: The child stdout pipe is live. F_GETPIPE_SZ takes no third argument.
         capacity = unsafe {
             libc::fcntl(
                 child.stdout.as_ref().unwrap().as_raw_fd(),
@@ -357,6 +358,7 @@ fn monitor_stops_descendants_holding_stdout_after_leader_exit() {
     let pid: i32 = pid.trim().parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
     // A grandchild may remain a zombie until its new parent reaps it.
+    // SAFETY: Signal zero checks for a process without delivering a signal.
     while unsafe { libc::kill(pid, 0) } == 0 {
         #[cfg(target_os = "linux")]
         if std::fs::read_to_string(format!("/proc/{pid}/stat"))

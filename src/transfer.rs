@@ -28,7 +28,7 @@ impl Input {
             }
         }
         #[cfg(unix)]
-        if let Some(file) = crate::signal::open_fifo(path, libc::O_RDONLY)? {
+        if let Some(file) = crate::signal::open_fifo(path, crate::signal::FifoAccess::Read)? {
             return Ok(Self::File(file));
         }
         File::open(path).map(Self::File)
@@ -278,6 +278,7 @@ fn duplicate(fd: RawFd) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: F_DUPFD_CLOEXEC succeeded and returned a new owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -309,6 +310,14 @@ pub fn wait_ready(fd: RawFd, events: i16, display: &mut Display) -> io::Result<(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn try_set_pipe_size(fd: RawFd, size: i32) {
+    // SAFETY: F_SETPIPE_SZ takes an integer size. Non-pipes return an error.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
+    }
+}
+
 pub fn buffered(
     input: &mut Input,
     output: &mut Output,
@@ -320,9 +329,7 @@ pub fn buffered(
     if let (Some(size), Some(fd)) = (display.config.pipe_buffer, output.fd()) {
         // -J is independent of the transfer backend. A denied or unsupported
         // capacity change is intentionally ignored, matching upstream.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
-        }
+        try_set_pipe_size(fd, size);
     }
     let mut storage = AlignedBuffer::new(display.config.buffer)?;
     let buffer_size = if display.config.direct_io {
@@ -547,6 +554,7 @@ pub fn kernel(
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
             return Ok(false);
         }
+        // SAFETY: Successful pipe2 returned two fresh descriptors, each adopted once.
         intermediate = Some(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) });
     }
     if let Some(size) = display.config.pipe_buffer {
@@ -558,9 +566,7 @@ pub fn kernel(
         .into_iter()
         .flatten()
         {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETPIPE_SZ, size);
-            }
+            try_set_pipe_size(fd, size);
         }
     }
     loop {
@@ -602,6 +608,7 @@ pub fn kernel(
                 .as_ref()
                 .map(|(_, w)| w.as_raw_fd())
                 .unwrap_or(out_fd);
+            // SAFETY: Both descriptors are live. Null offsets use their current positions.
             unsafe {
                 libc::splice(
                     in_fd,
@@ -652,6 +659,7 @@ pub fn kernel(
             let mut left = n;
             while left > 0 {
                 display.check_cancelled()?;
+                // SAFETY: The staging pipe and destination remain open. Neither offset is a pointer to user data.
                 let written = unsafe {
                     libc::splice(
                         read.as_raw_fd(),
@@ -749,6 +757,18 @@ impl Drop for AlignedBuffer {
 }
 
 #[cfg(target_os = "linux")]
+fn status_flags(fd: RawFd) -> i32 {
+    // SAFETY: F_GETFL takes no third argument. Invalid descriptors return -1.
+    unsafe { libc::fcntl(fd, libc::F_GETFL) }
+}
+
+#[cfg(target_os = "linux")]
+fn set_status_flags(fd: RawFd, flags: i32) -> i32 {
+    // SAFETY: F_SETFL takes an integer bitmask and retains no references.
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }
+}
+
+#[cfg(target_os = "linux")]
 pub struct DirectGuard {
     fd: RawFd,
     flags: i32,
@@ -756,9 +776,8 @@ pub struct DirectGuard {
 #[cfg(target_os = "linux")]
 impl DirectGuard {
     pub fn enable(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: fcntl reads/sets status flags on a live descriptor.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } < 0 {
+        let flags = status_flags(fd);
+        if flags < 0 || set_status_flags(fd, flags | libc::O_DIRECT) < 0 {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 format!("cannot enable direct I/O: {}", io::Error::last_os_error()),
@@ -770,9 +789,7 @@ impl DirectGuard {
 #[cfg(target_os = "linux")]
 impl Drop for DirectGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::fcntl(self.fd, libc::F_SETFL, self.flags);
-        }
+        set_status_flags(self.fd, self.flags);
     }
 }
 
@@ -785,19 +802,20 @@ fn direct_tail<T>(
 ) -> io::Result<T> {
     // Filesystems usually require sector-aligned lengths and offsets; 4096 is
     // conservative across supported block sizes. pv must preserve a short tail.
+    // SAFETY: SEEK_CUR with zero offset queries the position without taking ownership.
     let position = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
     if pointer as usize % 4096 == 0 && length % 4096 == 0 && position >= 0 && position % 4096 == 0 {
         return operation();
     }
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = status_flags(fd);
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) } < 0 {
+    if set_status_flags(fd, flags & !libc::O_DIRECT) < 0 {
         return Err(io::Error::last_os_error());
     }
     let result = operation();
-    let restored = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    let restored = set_status_flags(fd, flags);
     if restored < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -962,22 +980,19 @@ mod recovery_contracts {
     fn direct_tail_restores_descriptor_flags_even_when_the_operation_fails() {
         let file = tempfile::tempfile().unwrap();
         let fd = file.as_raw_fd();
-        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let before = status_flags(fd);
         {
             let _guard = DirectGuard::enable(fd).unwrap();
-            let direct = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let direct = status_flags(fd);
             let error = direct_tail(fd, std::ptr::null(), 1, || -> io::Result<()> {
-                assert_eq!(
-                    unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_DIRECT,
-                    0
-                );
+                assert_eq!(status_flags(fd) & libc::O_DIRECT, 0);
                 Err(io::Error::other("injected tail I/O failure"))
             })
             .unwrap_err();
             assert!(error.to_string().contains("injected"));
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, direct);
+            assert_eq!(status_flags(fd), direct);
         }
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, before);
+        assert_eq!(status_flags(fd), before);
         assert!(DirectGuard::enable(-1).is_err());
         assert!(direct_tail(-1, std::ptr::null(), 1, || Ok(())).is_err());
     }

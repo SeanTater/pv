@@ -164,14 +164,14 @@ fn unsupported_kernel_input_falls_back_without_losing_bytes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn staged_kernel_bytes_are_preserved_when_output_requires_buffered_fallback() {
-    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
     use std::process::{Command as Process, Stdio};
     let mut input = NamedTempFile::new().unwrap();
     let data: Vec<_> = (0..300_003).map(|i| (i % 251) as u8).collect();
     input.write_all(&data).unwrap();
     let (writer, reader) = UnixDatagram::pair().unwrap();
-    let output = unsafe { std::fs::File::from_raw_fd(writer.into_raw_fd()) };
+    let output = std::fs::File::from(OwnedFd::from(writer));
     let mut child = Process::new(assert_cmd::cargo::cargo_bin("pv"))
         .args(["-q"])
         .arg(input.path())

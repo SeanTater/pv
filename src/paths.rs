@@ -76,9 +76,9 @@ fn file_id(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<Option<F
     };
 
     let handle = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The caller keeps the handle alive for both queries. The output
     // structure is writable, and its fields are read only on success.
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe {
         if GetFileType(handle) != FILE_TYPE_DISK {
             return Ok(None);
@@ -199,7 +199,7 @@ pub fn check_pair(input: &Input, output: &Output) -> io::Result<()> {
 fn open_checked(config: &Config, destination: Destination, path: &str) -> io::Result<File> {
     #[cfg(unix)]
     if destination != Destination::Spool {
-        if let Some(file) = crate::signal::open_fifo(path, libc::O_WRONLY)? {
+        if let Some(file) = crate::signal::open_fifo(path, crate::signal::FifoAccess::Write)? {
             return Ok(file);
         }
     }

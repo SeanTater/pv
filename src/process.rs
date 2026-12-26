@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod monitored_child;
 use crate::cli::Config;
 #[cfg(unix)]
 use crate::{
@@ -6,11 +8,11 @@ use crate::{
     transfer::{self, Input, Output},
 };
 #[cfg(unix)]
+use monitored_child::MonitoredChild;
+#[cfg(unix)]
 use std::{
     fs::File,
     io,
-    os::fd::OwnedFd,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
@@ -22,7 +24,7 @@ use std::{
 
 #[cfg(unix)]
 pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
 
     let Some(command) = config.files.first() else {
         return Err("--monitor requires -- COMMAND [ARGS]".into());
@@ -31,23 +33,7 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
     let sink =
         Output::open(&config).map_err(|e| crate::error::io_failure(2, "output open error", e))?;
     crate::paths::check_pair(&source, &sink)?;
-    // A parent can pass SIGCHLD=SIG_IGN through exec. Disable automatic
-    // reaping so the child PID remains reserved until our explicit wait.
-    // SAFETY: no child or monitor threads have been started yet.
-    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut child = Command::new(command)
-        .args(&config.files[1..])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            crate::error::io_failure(2, &format!("cannot start monitored command '{command}'"), e)
-        })?;
-    let input_pipe = File::from(OwnedFd::from(child.stdin.take().unwrap()));
-    let output_pipe = File::from(OwnedFd::from(child.stdout.take().unwrap()));
+    let (child, input_pipe, output_pipe) = MonitoredChild::spawn(command, &config.files[1..])?;
 
     let side = config.monitor.as_deref().unwrap();
     let mut input = monitor_display(&config, "input", matches!(side, "out" | "1"));
@@ -69,11 +55,9 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
         if result.is_err() {
             cancel_input.store(true, Ordering::Relaxed);
             cancel_output.store(true, Ordering::Relaxed);
-            terminate_group(&child);
         }
         // Reap the direct child even if a worker failed to start.
-        let status = child.wait();
-        result.and(status)
+        child.finish(result)
     });
     crate::signal::check()?;
     let status = result?;
@@ -120,7 +104,7 @@ fn start_workers<'scope>(
 
 #[cfg(unix)]
 fn supervise(
-    child: &Child,
+    child: &MonitoredChild,
     errors: mpsc::Receiver<io::Error>,
     cancel_input: &AtomicBool,
 ) -> io::Result<()> {
@@ -128,7 +112,7 @@ fn supervise(
     let mut drained = false;
     loop {
         crate::signal::check()?;
-        if exited(child)? {
+        if child.exited()? {
             // Stop reading upstream but preserve the last bytes of stdout.
             cancel_input.store(true, Ordering::Relaxed);
             if drained {
@@ -145,40 +129,6 @@ fn supervise(
                 Err(RecvTimeoutError::Timeout) => (),
             }
         }
-    }
-}
-
-/// Observe exit without reaping. The child's PID must stay reserved as a
-/// process group ID while descendants can still hold the output pipe open.
-#[cfg(unix)]
-fn exited(child: &Child) -> io::Result<bool> {
-    // SAFETY: waitid fills the siginfo buffer. With WNOHANG its PID remains
-    // zero if there is no status to report.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        if libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, flags) == 0 {
-            return Ok(info.si_pid() != 0);
-        }
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::Interrupted {
-        return Ok(false);
-    }
-    Err(error)
-}
-
-/// Forward the original signal to the entire command group. Processes that
-/// explicitly leave this group (e.g. via setsid) are outside our control.
-#[cfg(unix)]
-fn terminate_group(child: &Child) {
-    let group = -(child.id() as libc::pid_t);
-    let signal = crate::signal::received().unwrap_or(libc::SIGTERM);
-    // SAFETY: process_group(0) isolated the child from pv's own group.
-    // We don't reap the leader until both signals have been sent.
-    if unsafe { libc::kill(group, signal) } == 0 {
-        thread::sleep(Duration::from_millis(200));
-        unsafe { libc::kill(group, libc::SIGKILL) };
     }
 }
 
