@@ -199,7 +199,7 @@ pub fn check_pair(input: &Input, output: &Output) -> io::Result<()> {
 fn open_checked(config: &Config, destination: Destination, path: &str) -> io::Result<File> {
     #[cfg(unix)]
     if destination != Destination::Spool {
-        if let Some(file) = crate::signals::open_fifo(path, libc::O_WRONLY)? {
+        if let Some(file) = crate::signal::open_fifo(path, libc::O_WRONLY)? {
             return Ok(file);
         }
     }

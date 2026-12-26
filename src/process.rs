@@ -31,7 +31,6 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
     let sink =
         Output::open(&config).map_err(|e| crate::error::io_failure(2, "output open error", e))?;
     crate::paths::check_pair(&source, &sink)?;
-    crate::signals::install()?;
     // A parent can pass SIGCHLD=SIG_IGN through exec. Disable automatic
     // reaping so the child PID remains reserved until our explicit wait.
     // SAFETY: no child or monitor threads have been started yet.
@@ -39,11 +38,14 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
         return Err(io::Error::last_os_error().into());
     }
     let mut child = Command::new(command)
-        .process_group(0)
         .args(&config.files[1..])
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| {
+            crate::error::io_failure(2, &format!("cannot start monitored command '{command}'"), e)
+        })?;
     let input_pipe = File::from(OwnedFd::from(child.stdin.take().unwrap()));
     let output_pipe = File::from(OwnedFd::from(child.stdout.take().unwrap()));
 
@@ -73,9 +75,7 @@ pub fn monitor(config: Config) -> Result<i32, Box<dyn std::error::Error>> {
         let status = child.wait();
         result.and(status)
     });
-    if let Some(signal) = crate::signals::received() {
-        return Ok(128 + signal);
-    }
+    crate::signal::check()?;
     let status = result?;
     Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(1)))
 }
@@ -127,7 +127,7 @@ fn supervise(
     const POLL: Duration = Duration::from_millis(25);
     let mut drained = false;
     loop {
-        crate::signals::check()?;
+        crate::signal::check()?;
         if exited(child)? {
             // Stop reading upstream but preserve the last bytes of stdout.
             cancel_input.store(true, Ordering::Relaxed);
@@ -173,7 +173,7 @@ fn exited(child: &Child) -> io::Result<bool> {
 #[cfg(unix)]
 fn terminate_group(child: &Child) {
     let group = -(child.id() as libc::pid_t);
-    let signal = crate::signals::received().unwrap_or(libc::SIGTERM);
+    let signal = crate::signal::received().unwrap_or(libc::SIGTERM);
     // SAFETY: process_group(0) isolated the child from pv's own group.
     // We don't reap the leader until both signals have been sent.
     if unsafe { libc::kill(group, signal) } == 0 {

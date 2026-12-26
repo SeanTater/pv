@@ -5,8 +5,7 @@ mod error;
 mod inputs;
 mod paths;
 mod process;
-#[cfg(unix)]
-mod signals;
+mod signal;
 mod terminal;
 mod throttle;
 mod transfer;
@@ -19,15 +18,23 @@ use transfer::{Input, Output};
 
 fn main() {
     if let Err(error) = run() {
-        let _ = writeln!(io::stderr().lock(), "pv: {error}");
-        std::process::exit(error::status(error.as_ref()));
+        let _ = error::report(error.as_ref(), &mut io::stderr().lock());
+        std::process::exit(
+            signal::received()
+                .map(|s| 128 + s)
+                .unwrap_or_else(|| error::status(error.as_ref())),
+        );
     }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse_normalized().map_err(|e| error::Failure::new(64, e))?;
+    let _signals = signal::install()
+        .map_err(|e| error::io_failure(1, "cannot install termination handlers", e))?;
     if let Some(pid) = config.remote.or(config.query) {
-        let snapshot = control::request(pid, &config)?;
+        let snapshot = control::request(pid, &config).map_err(|e| {
+            error::io_failure(1, &format!("cannot contact Rust pv process {pid}"), e)
+        })?;
         if config.query.is_some() {
             let mut display = Display::new(config);
             display.load_snapshot(snapshot);
@@ -48,23 +55,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    #[cfg(unix)]
-    signals::install()?;
-    let result = if config.watchfd.is_empty() {
+    if config.watchfd.is_empty() {
         transfer_files(config)
     } else {
         process::watch(config)
-    };
-    #[cfg(unix)]
-    if let Some(signal) = signals::received() {
-        let name = match signal {
-            libc::SIGINT => "Interrupt",
-            libc::SIGHUP => "Hangup",
-            _ => "Terminated",
-        };
-        return Err(error::Failure::new(32, format!("interrupted by a signal: {name}")).into());
     }
-    result
 }
 
 fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -76,7 +71,7 @@ fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> 
         config.total = inputs::estimate_total(&config);
     }
     #[cfg(unix)]
-    signals::check()?;
+    signal::check()?;
     let mut failed = false;
     let mut inputs = inputs::open_in_order(&config.files, &mut failed).peekable();
     // Don't truncate an existing destination when every input failed.
@@ -85,24 +80,36 @@ fn transfer_files(mut config: Config) -> Result<(), Box<dyn std::error::Error>> 
         return Err(error::Failure::new(2, "no readable inputs").into());
     }
     #[cfg(unix)]
-    signals::check()?;
+    signal::check()?;
     let mut display = Display::new(config.clone());
     #[cfg(unix)]
     {
         display.control = control::Control::bind().ok();
     }
-    paths::write_pid(&config)?;
+    if let Some(path) = &config.pidfile {
+        paths::write_pid(&config)
+            .map_err(|e| error::io_failure(2, &format!("cannot write PID file '{path}'"), e))?;
+    }
     if let Some(path) = &config.store_and_forward {
         let mut spool = if path == "-" {
-            tempfile::tempfile()?
+            tempfile::tempfile()
+                .map_err(|e| error::io_failure(2, "cannot create temporary staging file", e))?
         } else {
-            paths::open_spool(&config, path)?
+            paths::open_spool(&config, path).map_err(|e| {
+                error::io_failure(2, &format!("cannot create staging file '{path}'"), e)
+            })?
         };
-        let mut staged_output = Output::File(spool.try_clone()?);
+        let mut staged_output = Output::File(
+            spool
+                .try_clone()
+                .map_err(|e| error::io_failure(2, "cannot duplicate staging file", e))?,
+        );
         // Use the same bounded, counted, paced engine in both phases. In
         // particular --stop-at-size must not consume excess data while staging.
         copy(inputs, &mut staged_output, &mut display)?;
-        spool.seek(SeekFrom::Start(0))?;
+        spool
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| error::io_failure(8, "cannot rewind staging file", e))?;
         if config.total.is_none() {
             config.total = Some(display.units);
         }
@@ -125,7 +132,13 @@ fn send(inputs: impl Iterator<Item = Input>, display: &mut Display) -> io::Resul
     output
         .truncate_named(&display.config)
         .map_err(|e| error::io_failure(2, "output truncate error", e))?;
-    copy(inputs, &mut output, display)
+    copy(inputs, &mut output, display).map_err(|e| {
+        error::io_failure(
+            error::status(&e),
+            &format!("transfer failed after {} bytes", display.bytes),
+            e,
+        )
+    })
 }
 
 fn copy(
@@ -148,6 +161,18 @@ fn copy(
     };
 
     let mut throttle = Throttle::default();
+    if error::debug_enabled() {
+        eprintln!(
+            "pv: debug: pv {} on {}-{}; buffer={} bytes, limit={}, buffered={}, line_mode={}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            display.config.buffer,
+            display.config.limit,
+            display.config.no_splice,
+            display.config.line_mode
+        );
+    }
     // Check before advancing the iterator. The next open may block on a FIFO.
     while display.remaining() != Some(0) {
         let Some(mut input) = inputs.next() else {
@@ -169,5 +194,11 @@ fn copy(
     output
         .finish(display.config.sparse)
         .map_err(|e| error::io_failure(16, "write error", e))?;
+    if error::debug_enabled() {
+        eprintln!(
+            "pv: debug: copied {} bytes via {}",
+            display.bytes, display.method
+        );
+    }
     display.finish()
 }

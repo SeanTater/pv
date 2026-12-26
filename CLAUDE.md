@@ -13,7 +13,7 @@ This Rust implementation targets drop-in compatibility with upstream pv 1.12.0. 
 - `src/display.rs`: format parsing, counters, rolling rates, timing, statistics, and rendering.
 - `src/error.rs`: typed failure categories and exit statuses.
 - `src/control.rs`: private Unix socket updates and queries.
-- `src/signals.rs`: Unix termination requests and interruptible FIFO opens.
+- `src/signal.rs`: Unix termination requests and interruptible FIFO opens.
 - `src/process.rs`: command monitoring and Linux descriptor watching.
 - `src/terminal.rs`: terminal dimensions and coordinated cursor rows.
 

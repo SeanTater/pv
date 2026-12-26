@@ -43,7 +43,9 @@ pub fn open_in_order<'a>(
         .filter_map(move |path| match Input::open(path) {
             Ok(input) => Some(input),
             Err(error) => {
-                eprintln!("pv: failed to open '{path}': {error}");
+                let failure =
+                    crate::error::io_failure(2, &format!("cannot open input '{path}'"), error);
+                let _ = crate::error::report(&failure, &mut std::io::stderr().lock());
                 *failed = true;
                 None
             }

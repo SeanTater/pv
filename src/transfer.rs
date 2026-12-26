@@ -28,7 +28,7 @@ impl Input {
             }
         }
         #[cfg(unix)]
-        if let Some(file) = crate::signals::open_fifo(path, libc::O_RDONLY)? {
+        if let Some(file) = crate::signal::open_fifo(path, libc::O_RDONLY)? {
             return Ok(Self::File(file));
         }
         File::open(path).map(Self::File)
@@ -54,12 +54,13 @@ impl Input {
             return Ok(Some(f.metadata()?.len().saturating_sub(position)));
         }
         let mut count = 0u64;
-        let mut buffer = vec![0; 128 * 1024];
+        let mut buffer = AlignedBuffer::new(128 * 1024)?;
+        let buffer = buffer.slice();
         let result = (|| {
             loop {
                 #[cfg(unix)]
-                crate::signals::check()?;
-                let n = match f.read(&mut buffer) {
+                crate::signal::check()?;
+                let n = match f.read(buffer) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     other => other?,
                 };
@@ -159,9 +160,10 @@ impl Output {
             return crate::paths::open_output(config, path)
                 .map(Self::File)
                 .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("failed to create output file '{path}': {e}"),
+                    crate::error::io_failure(
+                        2,
+                        &format!("failed to create output file '{path}'"),
+                        e,
                     )
                 });
         }
@@ -459,6 +461,7 @@ fn write_payload(
         let mut left = data;
         let output_pipe = output.pipe();
         while !left.is_empty() {
+            crate::signal::check()?;
             #[cfg(unix)]
             if let Some(fd) = output.fd() {
                 if output_pipe {
@@ -671,10 +674,11 @@ pub fn kernel(
                         // Input has already advanced. Drain staged bytes with read/write
                         // before falling back, rather than losing or duplicating them.
                         let mut read = read;
-                        let mut staged = vec![0; left];
-                        read.read_exact(&mut staged)
+                        let mut staged = AlignedBuffer::new(left)?;
+                        let staged = &mut staged.slice()[..left];
+                        read.read_exact(staged)
                             .map_err(|e| crate::error::io_failure(8, "read error", e))?;
-                        write_payload(output, &staged, left as u64, display)?;
+                        write_payload(output, staged, left as u64, display)?;
                         return Ok(false);
                     }
                     return Err(crate::error::io_failure(16, "write error", e));
@@ -706,6 +710,12 @@ pub struct AlignedBuffer {
 }
 impl AlignedBuffer {
     pub fn new(size: usize) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "transfer buffer must be nonzero",
+            ));
+        }
         let size = size
             .checked_add(4095)
             .ok_or_else(|| io::Error::other("buffer overflow"))?
@@ -714,7 +724,14 @@ impl AlignedBuffer {
         let layout = std::alloc::Layout::from_size_align(size, 4096).map_err(io::Error::other)?;
         // SAFETY: layout has nonzero size and valid power-of-two alignment.
         let pointer = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-            .ok_or_else(|| io::Error::other("cannot allocate transfer buffer"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::OutOfMemory,
+                    format!(
+                        "cannot allocate {size}-byte transfer buffer; reduce --buffer-size (-B)"
+                    ),
+                )
+            })?;
         Ok(Self { pointer, layout })
     }
     pub fn slice(&mut self) -> &mut [u8] {
@@ -790,7 +807,7 @@ fn direct_tail<T>(
 fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
         #[cfg(unix)]
-        crate::signals::check()?;
+        crate::signal::check()?;
         match reader.read(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             result => return result,
@@ -801,7 +818,7 @@ fn read_retry(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 fn write_retry(writer: &mut impl Write, buffer: &[u8]) -> io::Result<usize> {
     loop {
         #[cfg(unix)]
-        crate::signals::check()?;
+        crate::signal::check()?;
         match writer.write(buffer) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Ok(0) if !buffer.is_empty() => {
@@ -894,5 +911,74 @@ mod fault_tests {
             write_retry(&mut writer, b"x").unwrap_err().kind(),
             ErrorKind::WriteZero
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_contracts {
+    use super::*;
+
+    #[test]
+    fn seekable_recovery_rounds_to_block_and_never_skips_past_eof_or_stop_size() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"0123456789").unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        let mut input = Input::File(file);
+        assert_eq!(input.skip_error(4, None).unwrap(), 1);
+        assert_eq!(input.skip_error(8, Some(2)).unwrap(), 2);
+        assert_eq!(input.skip_error(8, None).unwrap(), 2);
+        assert_eq!(input.skip_error(8, None).unwrap(), 2);
+        assert_eq!(input.skip_error(8, None).unwrap(), 0);
+        let mut tail = [0; 1];
+        assert_eq!(input.read(&mut tail).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_recovery_rejects_non_seekable_streams_instead_of_fabricating_data() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut input = Input::File(File::from(OwnedFd::from(socket)));
+        let error = input.skip_error(1, None).unwrap_err();
+        assert!(error.to_string().contains("non-seekable"));
+    }
+
+    #[test]
+    fn aligned_transfer_storage_is_initialized_and_rejects_overflow() {
+        for size in [1, 4096, 4097] {
+            let mut buffer = AlignedBuffer::new(size).unwrap();
+            let bytes = buffer.slice();
+            assert!(bytes.len() >= size);
+            assert_eq!(bytes.as_ptr() as usize % 4096, 0);
+            assert!(bytes.iter().all(|&byte| byte == 0));
+            bytes[size - 1] = 42;
+        }
+        assert!(AlignedBuffer::new(usize::MAX).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_tail_restores_descriptor_flags_even_when_the_operation_fails() {
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        {
+            let _guard = DirectGuard::enable(fd).unwrap();
+            let direct = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let error = direct_tail(fd, std::ptr::null(), 1, || -> io::Result<()> {
+                assert_eq!(
+                    unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_DIRECT,
+                    0
+                );
+                Err(io::Error::other("injected tail I/O failure"))
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("injected"));
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, direct);
+        }
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, before);
+        assert!(DirectGuard::enable(-1).is_err());
+        assert!(direct_tail(-1, std::ptr::null(), 1, || Ok(())).is_err());
     }
 }

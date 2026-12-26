@@ -295,7 +295,17 @@ fn monitor_exits_while_upstream_is_still_open() {
 
 fn signal_monitor(script: &str, signal: i32) -> TempDir {
     let dir = TempDir::new().unwrap();
-    let mut monitor = Process::new(assert_cmd::cargo::cargo_bin("pv"))
+    use std::os::unix::process::CommandExt;
+    let mut command = Process::new(assert_cmd::cargo::cargo_bin("pv"));
+    // A background test runner may have inherited SIG_IGN from its shell.
+    // SAFETY: signal is async-signal-safe and only affects the child.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut monitor = command
         .current_dir(dir.path())
         .args(["-q", "-M", "both", "--", "sh", "-c", script])
         .stdin(Stdio::null())

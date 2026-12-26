@@ -74,14 +74,23 @@ jobs:
       uses: baptiste0928/cargo-install@v3
       with:
         crate: cargo-tarpaulin
+        version: 0.37.5
 
     - name: Generate coverage report
-      run: cargo tarpaulin --verbose --all-features --workspace --timeout 120 --out xml
+      run: cargo tarpaulin --engine llvm --all-features --workspace --timeout 120 --fail-under 90 --out Xml --out Json --output-dir coverage
+
+    - name: Preserve coverage reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-linux
+        path: coverage/
+        if-no-files-found: warn
 
     - name: Upload coverage reports
       uses: codecov/codecov-action@v4
       with:
-        file: ./cobertura.xml
+        files: ./coverage/cobertura.xml
         flags: unittests
         name: codecov-umbrella
         fail_ci_if_error: false
@@ -152,3 +161,38 @@ jobs:
         make -j2
     - name: Compare behavioral contracts
       run: PV_REFERENCE="$RUNNER_TEMP/pv-1.12.0/pv" cargo test --locked --test compatibility_tests
+
+  documentation:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - run: cargo build --locked
+    - name: Check generated man page and local examples
+      run: |
+        python3 scripts/generate_man.py --binary target/debug/pv --check
+        python3 scripts/check_examples.py --binary target/debug/pv
+    - name: Render man page
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y groff
+        groff -man -Tutf8 -ww docs/pv.1 > /dev/null
+
+  linux-32-bit:
+    name: Linux 32-bit reliability
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: i686-unknown-linux-gnu
+    - name: Install 32-bit linker and C runtime
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-multilib
+    - name: Run native 32-bit reliability and resource tests
+      run: cargo test --locked --target i686-unknown-linux-gnu --test reliability_tests --test resource_limits
